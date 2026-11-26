@@ -19,9 +19,12 @@ const VideoCodecH264 = "h264"
 // WhatsApp video negotiation.
 const VideoStateDecH264 = "H264"
 
+// The dec attribute lists what this client decodes, and the peer may then send any codec in
+// it. Only H.264 is listed: the video path here depacketizes H.264 only (rtp.RtpPayloadTypeH264),
+// so a peer that picked AV1 would send a picture nothing here can read.
 const (
 	VideoDecRequest = "H264"
-	VideoDecAccept  = "H264,AV1"
+	VideoDecAccept  = "H264"
 )
 
 const (
