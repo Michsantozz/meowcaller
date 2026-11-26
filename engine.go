@@ -74,6 +74,8 @@ type engineCall struct {
 	waitingRoomCancel context.CancelFunc
 	inviteSelfDevice  groupCallDevice
 	invitePeerDevice  groupCallDevice
+	// The callee device that answered an outgoing 1:1 call: the first <accept> wins.
+	answeredBy types.JID
 
 	// The callee <accept> is deferred until the caller's <mute_v2> arrives.
 	acceptPending bool
@@ -172,6 +174,10 @@ func (e *engine) install() {
 		case *events.CallTransport:
 			e.onRelay(ev.CallID, ev.Data)
 		case *events.CallTerminate:
+			if e.terminateFromRingingSibling(ev) {
+				e.c.log.Info().Str("call_id", ev.CallID).Str("from", ev.From.String()).Msg("ignored a terminate from a peer device that did not answer")
+				return
+			}
 			e.onTerminate(ev.CallID, ev.Reason)
 		case *events.CallReject:
 			e.onReject(ev)
@@ -924,6 +930,9 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 		if !ev.From.IsEmpty() {
 			current.from = ev.From
 			answeringPeer = preferQualifiedPeer(current.peerLID, ev.From)
+			if current.answeredBy.IsEmpty() {
+				current.answeredBy = ev.From
+			}
 		}
 		if answeringPeer != "" && answeringPeer != current.peerLID {
 			current.peerLID = answeringPeer
@@ -1276,6 +1285,22 @@ func (e *engine) onVideoStanza(v *waBinary.Node) {
 }
 
 // onTerminate tears down a call's media and fires the Call's OnEnd listener.
+// terminateFromRingingSibling reports whether a <terminate> for an answered outgoing 1:1
+// call comes from one of the callee's other devices. The offer rings every device of the
+// callee; one that did not answer gives up ringing on its own and says so with a
+// <terminate> (observed about 80 s after the accept), which is not the call ending: only
+// the device that answered ends it.
+func (e *engine) terminateFromRingingSibling(ev *events.CallTerminate) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m := e.calls[ev.CallID]
+	if m == nil || m.group || m.direction != CallDirectionOutgoing || m.answeredBy.IsEmpty() || ev.From.IsEmpty() {
+		return false
+	}
+	// A device of the same account (user and server), other than the one that answered.
+	return ev.From.User == m.answeredBy.User && ev.From.Server == m.answeredBy.Server && ev.From.Device != m.answeredBy.Device
+}
+
 func (e *engine) onTerminate(callID, reason string) {
 	e.c.log.Info().Str("call_id", callID).Str("reason", reason).Msg("call terminated")
 	e.finishCall(callID, reason)

@@ -583,3 +583,30 @@ func TestFinishCallClosesAttachedAudioDevices(t *testing.T) {
 		t.Fatalf("audio sink close count = %d, want 1", sink.closeCount)
 	}
 }
+
+func TestTerminateFromADeviceThatDidNotAnswerIsNotTheCallEnding(t *testing.T) {
+	eng, _ := testEngineWithOutgoingCall()
+	phone := types.JID{User: "222222222222222", Server: types.HiddenUserServer}
+	companion := types.JID{User: "222222222222222", Server: types.HiddenUserServer, Device: 80}
+	terminate := func(from types.JID) *events.CallTerminate {
+		return &events.CallTerminate{BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: from}}
+	}
+
+	if eng.terminateFromRingingSibling(terminate(companion)) {
+		t.Fatal("before anyone answered, a terminate from any device ends the call")
+	}
+	eng.onAccept(&events.CallAccept{
+		BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: phone},
+		Data:          &waBinary.Node{Tag: "accept"},
+	})
+	if !eng.terminateFromRingingSibling(terminate(companion)) {
+		t.Fatal("a terminate from a device that did not answer must not end the answered call")
+	}
+	if eng.terminateFromRingingSibling(terminate(phone)) {
+		t.Fatal("a terminate from the device that answered ends the call")
+	}
+	stranger := types.JID{User: "333333333333333", Server: types.HiddenUserServer, Device: 80}
+	if eng.terminateFromRingingSibling(terminate(stranger)) {
+		t.Fatal("a terminate from another account is not a ringing sibling")
+	}
+}
