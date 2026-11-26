@@ -59,6 +59,16 @@ func (e *engine) maybeStartMedia(callID string) {
 		e.mu.Unlock()
 		return
 	}
+	// A ringing 1:1 call has no media plane: the relay is dialed once the call is
+	// answered here, as WA Web does. A ringing device that joins the relay and sends
+	// media competes with the device of the same account that does answer, and the
+	// caller then gets this device's packets, which it cannot open, instead of the
+	// answering device's.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/6e89a564cd3a28943df0e1896ec55120e59b21f8/src/voip/facade.rs#L502-L503
+	if !m.group && m.direction == CallDirectionIncoming && !m.answered {
+		e.mu.Unlock()
+		return
+	}
 	if !m.group && m.relay == nil {
 		e.mu.Unlock()
 		return

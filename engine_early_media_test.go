@@ -74,3 +74,16 @@ func TestMuteV2WhileRingingIsKeptForAnswer(t *testing.T) {
 		t.Fatalf("phase = %v, want ringing", call.State())
 	}
 }
+
+func TestRingingCallDoesNotStartMediaBeforeTheAnswer(t *testing.T) {
+	eng, _, _ := testEngineWithIncomingCall()
+	m := eng.calls["CID"]
+	m.relay = &relayData{}
+	m.callKey = make([]byte, 32)
+
+	eng.maybeStartMedia("CID")
+
+	if m.started {
+		t.Fatal("a ringing call dialed the relay before it was answered")
+	}
+}
