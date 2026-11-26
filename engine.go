@@ -76,6 +76,10 @@ type engineCall struct {
 	invitePeerDevice  groupCallDevice
 	// The callee device that answered an outgoing 1:1 call: the first <accept> wins.
 	answeredBy types.JID
+	// The callee devices an outgoing 1:1 offer rang. The caller dismisses the ones that
+	// did not answer (dismissRingingSiblings); taken once, so a repeated <accept> does
+	// not dismiss twice.
+	ringDevices []types.JID
 
 	// The callee <accept> is deferred until the caller's <mute_v2> arrives.
 	acceptPending bool
@@ -512,6 +516,7 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 	m.direction = CallDirectionOutgoing
 	m.localVideo = opts.Video
 	m.remoteVideo = opts.Video
+	m.ringDevices = devices
 	m.inviteSelfDevice = groupCallDevice{
 		JID: self, CapabilityVersion: 1,
 		Capability: append([]byte(nil), signaling.CapabilityOffer...),
@@ -921,8 +926,12 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 	}
 	e.mu.Lock()
 	var rekeyPeer func(string) error
+	var siblings []types.JID
 	answeringPeer := ev.From.String()
 	if current := e.calls[ev.CallID]; current != nil {
+		if !ev.From.IsEmpty() {
+			siblings, current.ringDevices = current.ringDevices, nil
+		}
 		if device, ok := inviteDeviceCapability(ev.From, ev.Data); ok {
 			current.invitePeerDevice = device
 		}
@@ -940,6 +949,7 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 		}
 	}
 	e.mu.Unlock()
+	e.dismissRingingSiblings(ev.CallID, m.creator, ev.From, siblings)
 	if rekeyPeer != nil {
 		if err := rekeyPeer(answeringPeer); err != nil {
 			e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Str("peer_lid", answeringPeer).Msg("failed to rekey media to answering device")
@@ -1005,6 +1015,37 @@ func preferQualifiedPeer(current string, signaled types.JID) string {
 }
 
 // onReject tears down an outgoing call when the peer declines it.
+// terminateReasonAcceptedElsewhere tells a callee device that another of the callee's
+// devices answered the call.
+const terminateReasonAcceptedElsewhere = "accepted_elsewhere"
+
+// dismissRingingSiblings tells the callee devices that did not answer an outgoing call
+// to stop ringing. The dismissal is the caller's job: the callee never dismisses its own
+// other devices, so one left ringing goes on until its own timeout.
+//
+// One <terminate> goes to each device JID, as WA Web sends it: the server routes call
+// signaling per device, and a <destination> block is only fanned out for an offer.
+func (e *engine) dismissRingingSiblings(callID string, creator, answerer types.JID, rung []types.JID) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/6e89a564cd3a28943df0e1896ec55120e59b21f8/src/voip/direct_ingress.rs#L499-L587
+	reason := terminateReasonAcceptedElsewhere
+	for _, device := range rung {
+		// Device identity, not JID equality: the device list and the <accept> can name
+		// the same device with a different agent.
+		if device.User == answerer.User && device.Server == answerer.Server && device.Device == answerer.Device {
+			continue
+		}
+		term := signaling.BuildTerminate(&signaling.TerminateParams{
+			CallID: callID, To: device, CallCreator: creator, Reason: &reason,
+		})
+		term.Attrs["id"] = e.nextCallNodeID()
+		if err := e.transmitCallNode(context.Background(), term); err != nil {
+			e.c.log.Warn().Err(err).Str("call_id", callID).Str("device", device.String()).Msg("failed to dismiss a ringing device of the peer")
+			continue
+		}
+		e.c.log.Debug().Str("call_id", callID).Str("device", device.String()).Msg("dismissed a ringing device of the peer")
+	}
+}
+
 func (e *engine) onReject(ev *events.CallReject) {
 	m := e.lookup(ev.CallID)
 	if m == nil {

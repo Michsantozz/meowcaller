@@ -610,3 +610,43 @@ func TestTerminateFromADeviceThatDidNotAnswerIsNotTheCallEnding(t *testing.T) {
 		t.Fatal("a terminate from another account is not a ringing sibling")
 	}
 }
+
+func TestOutgoingAcceptDismissesThePeersOtherRingingDevices(t *testing.T) {
+	eng, _ := testEngineWithOutgoingCall()
+	phone := types.JID{User: "222222222222222", Server: types.HiddenUserServer}
+	companion := types.JID{User: "222222222222222", Server: types.HiddenUserServer, Device: 80}
+	eng.calls["CID"].ringDevices = []types.JID{phone, companion}
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	accept := &events.CallAccept{
+		BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: phone},
+		Data:          &waBinary.Node{Tag: "accept"},
+	}
+
+	eng.onAccept(accept)
+	eng.onAccept(accept)
+
+	if len(sent) != 1 {
+		t.Fatalf("sent %d call nodes, want one terminate to the device that did not answer", len(sent))
+	}
+	if to, _ := sent[0].Attrs["to"].(types.JID); to != companion {
+		t.Fatalf("terminate to = %v, want %v", sent[0].Attrs["to"], companion)
+	}
+	if id, _ := sent[0].Attrs["id"].(string); id == "" {
+		t.Fatal("terminate has no stanza id")
+	}
+	children, _ := sent[0].Content.([]waBinary.Node)
+	if len(children) != 1 || children[0].Tag != "terminate" {
+		t.Fatalf("call content = %v, want one terminate", sent[0].Content)
+	}
+	term := children[0]
+	if term.Attrs["reason"] != "accepted_elsewhere" || term.Attrs["call-id"] != "CID" || term.Attrs["call-creator"] != creatorJID() {
+		t.Fatalf("terminate attrs = %v", term.Attrs)
+	}
+	if content, _ := term.Content.([]waBinary.Node); len(content) != 0 {
+		t.Fatalf("terminate content = %v, want none: one stanza per device, no destination block", term.Content)
+	}
+}
