@@ -11,9 +11,19 @@ func TestParseReceptionReportForReadsThePeersSenderReportBlock(t *testing.T) {
 	want := RtcpReceptionReport{
 		Ssrc: ours, FractionLost: 64, CumulativeLost: 1234, ExtendedHighestSequence: 0x0001_0203,
 		Jitter: 480, LastSenderReport: 0x11223344, DelaySinceLastSenderReport: 0x00008000,
+		BytesReceived: 0x0008_1549, ReceiveRateBps: 758_055,
 	}
 	var cname [WhatsappRtcpCnameLen]byte
 	packet := BuildSenderReportWithSdesAndReception(0x99887766, &RtcpSenderStats{PacketsSent: 10}, 1_700_000_000_000, &cname, &want, true)
+
+	// The 24 bytes after the block: bytes received first, receive rate last, the
+	// words of unknown meaning zero.
+	var extension [24]byte
+	binary.BigEndian.PutUint32(extension[0:4], 0x0008_1549)
+	binary.BigEndian.PutUint32(extension[20:24], 758_055)
+	if got := [24]byte(packet[52:76]); got != extension {
+		t.Fatalf("extension = %x, want %x", got, extension)
+	}
 
 	got, ok := ParseReceptionReportFor(packet, ours)
 	if !ok {
@@ -86,5 +96,32 @@ func TestRoundTripMs(t *testing.T) {
 	}
 	if _, ok := RoundTripMs(sentMs+60_000, lsr, 0); ok {
 		t.Fatal("a 60 s round trip is not plausible")
+	}
+}
+
+func TestReceptionStatsReportTheBytesReceivedAndTheRateSinceTheLastReport(t *testing.T) {
+	const ssrc = uint32(0x01020304)
+	var stats RtcpReceptionStats
+	stats.Observe(ssrc, 1, 0, 1_000, 90_000)
+	stats.CountPayload(ssrc, 800)
+	stats.CountPayload(ssrc+1, 500) // another stream is not this one's bytes
+
+	first := stats.Report(1_000)
+	if first.BytesReceived != 800 || first.ReceiveRateBps != 0 {
+		t.Fatalf("first report = %d bytes at %d bit/s, want 800 bytes and no rate yet", first.BytesReceived, first.ReceiveRateBps)
+	}
+
+	stats.Observe(ssrc, 2, 90_000, 2_000, 90_000)
+	stats.CountPayload(ssrc, 100_000)
+	second := stats.Report(2_000)
+	if second.BytesReceived != 100_800 || second.ReceiveRateBps != 800_000 {
+		t.Fatalf("second report = %d bytes at %d bit/s, want 100800 bytes at 800000 bit/s (100 kB in a second)", second.BytesReceived, second.ReceiveRateBps)
+	}
+
+	// A renumbered stream starts its count over.
+	stats.Observe(ssrc+7, 1, 0, 3_000, 90_000)
+	stats.CountPayload(ssrc+7, 40)
+	if third := stats.Report(3_000); third.BytesReceived != 40 || third.ReceiveRateBps != 0 {
+		t.Fatalf("after a new SSRC = %d bytes at %d bit/s, want 40 bytes and no rate yet", third.BytesReceived, third.ReceiveRateBps)
 	}
 }

@@ -65,7 +65,9 @@ type RtcpSenderStats struct {
 }
 
 // RtcpReceptionReport is the RFC 3550 receive-stream state carried in a Sender
-// Report. WhatsApp appends 24 bytes of transport statistics after this block.
+// Report. WhatsApp appends 24 bytes of transport statistics after this block in a
+// 1:1 call, six 32-bit words of which two are known: BytesReceived and
+// ReceiveRateBps.
 type RtcpReceptionReport struct {
 	Ssrc                       uint32
 	FractionLost               uint8
@@ -74,7 +76,17 @@ type RtcpReceptionReport struct {
 	Jitter                     uint32
 	LastSenderReport           uint32
 	DelaySinceLastSenderReport uint32
+	// BytesReceived is the payload bytes received on the stream so far, modulo 2^32:
+	// the first word of the 1:1 extension.
+	BytesReceived uint32
+	// ReceiveRateBps is the stream's receive rate since the previous report, in
+	// bit/s: the sixth word of the 1:1 extension.
+	ReceiveRateBps uint32
 }
+
+// rtcpReceptionExtensionLen is the size of the transport statistics WhatsApp appends
+// to the reception report of a 1:1 call.
+const rtcpReceptionExtensionLen = 24
 
 // RTCPGroupReportExtension is the opaque eight-byte suffix on one native group
 // audio reception report.
@@ -101,6 +113,22 @@ type RtcpReceptionStats struct {
 	lastSenderReport     uint32
 	lastSenderReportAtMs uint64
 	hasSenderReport      bool
+	// Payload bytes of the stream counted by CountPayload, and as of the last report,
+	// with when that report was made, for its receive rate.
+	payloadBytes      uint64
+	payloadBytesPrior uint64
+	reportedAtMs      uint64
+	hasReported       bool
+}
+
+// CountPayload counts the payload of a packet of the current stream, which Observe
+// has just seen.
+func (s *RtcpReceptionStats) CountPayload(ssrc uint32, bytes int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hasSsrc && s.ssrc == ssrc && bytes > 0 {
+		s.payloadBytes += uint64(bytes)
+	}
 }
 
 // Observe records one authenticated inbound RTP packet.
@@ -115,6 +143,9 @@ func (s *RtcpReceptionStats) Observe(ssrc uint32, sequence uint16, rtpTimestamp 
 		s.jitterQ4 = 0
 		s.lastSenderReport = 0
 		s.hasSenderReport = false
+		s.payloadBytes = 0
+		s.payloadBytesPrior = 0
+		s.hasReported = false
 		s.ssrc = ssrc
 		s.hasSsrc = true
 		s.baseSequence = sequence
@@ -207,11 +238,22 @@ func (s *RtcpReceptionStats) Report(nowMs uint64) *RtcpReceptionReport {
 	if jitter > uint64(^uint32(0)) {
 		jitter = uint64(^uint32(0))
 	}
+	var receiveRate uint64
+	if s.hasReported && nowMs > s.reportedAtMs {
+		receiveRate = (s.payloadBytes - s.payloadBytesPrior) * 8 * 1000 / (nowMs - s.reportedAtMs)
+		if receiveRate > uint64(^uint32(0)) {
+			receiveRate = uint64(^uint32(0))
+		}
+	}
+	s.payloadBytesPrior = s.payloadBytes
+	s.reportedAtMs = nowMs
+	s.hasReported = true
 	return &RtcpReceptionReport{
 		Ssrc: s.ssrc, FractionLost: fractionLost, CumulativeLost: int32(cumulativeLost),
 		ExtendedHighestSequence: s.sequenceCycles | uint32(s.maxSequence),
 		Jitter:                  uint32(jitter),
 		LastSenderReport:        s.lastSenderReport, DelaySinceLastSenderReport: dlsr,
+		BytesReceived: uint32(s.payloadBytes), ReceiveRateBps: uint32(receiveRate),
 	}
 }
 
@@ -326,9 +368,13 @@ func BuildSenderReportWithSdes(localSsrc uint32, stats *RtcpSenderStats, nowMs u
 }
 
 // BuildSenderReportWithSdesAndReception builds WhatsApp's native 1:1 compound
-// report. Its receive block is the RFC 3550 layout followed by 24 zero-valued
-// transport/BWE fields, matching the native unavailable-value representation.
-// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d37b1756d05fb34c9b6c2410c48dd20d27394929/wacore/src/voip/rtcp.rs#L461-L583
+// report. Its receive block is the RFC 3550 layout followed by 24 bytes of
+// transport/BWE fields. A native client fills the first word with the payload bytes
+// it received on the stream and the sixth with its receive rate in bit/s; those two
+// are written, and the words whose meaning is not known stay zero, the native
+// unavailable value. Left all zero, a native sender has no statement of what reached
+// us and lowers its video to 600 kbit/s a couple of minutes into a call.
+// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/6e89a564cd3a28943df0e1896ec55120e59b21f8/wacore/src/voip/rtcp.rs#L622-L638
 func BuildSenderReportWithSdesAndReception(localSsrc uint32, stats *RtcpSenderStats, nowMs uint64, cname *[WhatsappRtcpCnameLen]byte, report *RtcpReceptionReport, profileExtension bool) []byte {
 	sr := BuildSenderReport(localSsrc, stats, nowMs)
 	if profileExtension {
@@ -340,7 +386,10 @@ func BuildSenderReportWithSdesAndReception(localSsrc uint32, stats *RtcpSenderSt
 	if report != nil {
 		out[0] |= 1
 		out = appendReceptionReport(out, report)
-		out = append(out, make([]byte, 24)...)
+		var extension [rtcpReceptionExtensionLen]byte
+		binary.BigEndian.PutUint32(extension[0:4], report.BytesReceived)
+		binary.BigEndian.PutUint32(extension[20:24], report.ReceiveRateBps)
+		out = append(out, extension[:]...)
 		binary.BigEndian.PutUint16(out[2:4], uint16(len(out)/4-1))
 	}
 	out = append(out, sdes[:]...)

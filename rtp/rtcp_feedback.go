@@ -7,7 +7,8 @@ const RtcpPtRr uint8 = 201
 
 // ParseReceptionReportFor finds, in a compound RTCP packet, the reception report
 // block the peer wrote about mediaSsrc (our stream): how much of it was lost and
-// how much it jittered on arrival, plus the LSR/DLSR pair for the round trip.
+// how much it jittered on arrival, plus the LSR/DLSR pair for the round trip, and in
+// a 1:1 call the bytes it received and its receive rate.
 //
 // Only the first block of each SR/RR is read: WhatsApp appends transport
 // statistics (24 bytes in 1:1 calls, 8 in group calls) after each block, so the
@@ -43,7 +44,7 @@ func ParseReceptionReportFor(data []byte, mediaSsrc uint32) (RtcpReceptionReport
 		if lost&0x80_0000 != 0 {
 			lost -= 1 << 24 // 24-bit two's complement
 		}
-		return RtcpReceptionReport{
+		report := RtcpReceptionReport{
 			Ssrc:                       mediaSsrc,
 			FractionLost:               b[4],
 			CumulativeLost:             lost,
@@ -51,7 +52,13 @@ func ParseReceptionReportFor(data []byte, mediaSsrc uint32) (RtcpReceptionReport
 			Jitter:                     binary.BigEndian.Uint32(b[12:16]),
 			LastSenderReport:           binary.BigEndian.Uint32(b[16:20]),
 			DelaySinceLastSenderReport: binary.BigEndian.Uint32(b[20:24]),
-		}, true
+		}
+		// One block followed by exactly the 1:1 extension; a group report's is 8 bytes.
+		if extension := packet[block+24:]; len(extension) == rtcpReceptionExtensionLen {
+			report.BytesReceived = binary.BigEndian.Uint32(extension[0:4])
+			report.ReceiveRateBps = binary.BigEndian.Uint32(extension[20:24])
+		}
+		return report, true
 	}
 	return RtcpReceptionReport{}, false
 }

@@ -1015,6 +1015,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				videoReceiveStates[media.receiver] = videoState
 			}
 			videoReception.Observe(vh.Ssrc, vh.SequenceNumber, vh.Timestamp, uint64(time.Now().UnixMilli()), 90000)
+			videoReception.CountPayload(vh.Ssrc, len(media.Payload))
 			if vh.VideoExtension != nil {
 				orientation := vh.VideoExtension.DisplayOrientation()
 				if orientation != videoState.orientation {
@@ -1122,6 +1123,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			continue
 		}
 		audioReception.Observe(audio.SSRC, vh.SequenceNumber, audio.Timestamp, uint64(time.Now().UnixMilli()), SampleRate)
+		audioReception.CountPayload(audio.SSRC, audio.PayloadBytes)
 		audioPacketsIn.Add(1)
 		e.c.diag.Emit("rtp", map[string]any{
 			"event": "in", "ssrc": audio.SSRC, "seq": vh.SequenceNumber,
