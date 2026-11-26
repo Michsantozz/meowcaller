@@ -174,15 +174,30 @@ func ConnectRelayMedia(relayAddr *net.UDPAddr, opts ...Option) (*RelayMediaChann
 	cleanup = append(cleanup, assoc.Close)
 	lg.Debug().Msg("relay sctp association established")
 
-	// 4. Pre-negotiated DataChannel id=0. LoggerFactory is required: datachannel
-	// does not default it and dereferences it on construction.
-	dc, err := datachannel.Dial(assoc, 0, &datachannel.Config{
+	// 4. Pre-negotiated DataChannel id=0, opened the way WA Web opens it: unordered,
+	// never retransmitted. Media must not ride a reliable, ordered stream: one lost
+	// packet holds back every later one until it is retransmitted, so loss on the way
+	// to the relay reaches the peer as a stall and a burst instead of as loss, and
+	// the peer's reception reports never show it.
+	// The reliability goes on the SCTP stream itself: datachannel applies the channel
+	// type only when the open handshake is acknowledged, and a pre-negotiated channel
+	// has no handshake.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/6e89a564cd3a28943df0e1896ec55120e59b21f8/src/voip/transport/native.rs#L128-L136
+	stream, err := assoc.OpenStream(0, sctp.PayloadTypeWebRTCBinary)
+	if err != nil {
+		return fail(fmt.Errorf("sctp open stream: %w", err))
+	}
+	stream.SetReliabilityParams(true, sctp.ReliabilityTypeRexmit, 0)
+	// LoggerFactory is required: datachannel does not default it and dereferences it
+	// on construction.
+	dc, err := datachannel.Client(stream, &datachannel.Config{
+		ChannelType:   datachannel.ChannelTypePartialReliableRexmitUnordered,
 		Negotiated:    true,
 		Label:         DataChannelLabel,
 		LoggerFactory: logging.NewDefaultLoggerFactory(),
 	})
 	if err != nil {
-		return fail(fmt.Errorf("datachannel dial: %w", err))
+		return fail(fmt.Errorf("datachannel open: %w", err))
 	}
 	lg.Debug().Str("label", DataChannelLabel).Msg("relay datachannel open")
 
