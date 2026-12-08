@@ -833,6 +833,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 
 	buf := make([]byte, 1500)
 	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, groupForwardingInvalid uint64
+	// Payload types dropped as unknown, warned once each: a peer sending its audio on a type
+	// we do not decode leaves the call silent and unanswered with nothing else in the logs.
+	unknownPayloadTypes := make(map[uint8]bool)
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1117,6 +1120,11 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			continue
 		}
 		if kind != mediaPayloadAudio {
+			if !unknownPayloadTypes[vh.PayloadType] {
+				unknownPayloadTypes[vh.PayloadType] = true
+				log.Warn().Uint8("payload_type", vh.PayloadType).Uint32("ssrc", vh.Ssrc).Int("bytes", n).
+					Msg("dropping RTP of an unknown payload type")
+			}
 			log.Debug().Uint8("payload_type", vh.PayloadType).Uint32("ssrc", vh.Ssrc).Msg("dropping unknown RTP payload")
 			e.c.diag.Emit("rtp", map[string]any{
 				"event": "unknown_payload", "pt": vh.PayloadType, "ssrc": vh.Ssrc,
