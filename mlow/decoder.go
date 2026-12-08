@@ -11,6 +11,10 @@ import "github.com/rs/zerolog"
 
 const opusFrameSamps = 960 // 60 ms @ 16 kHz
 
+// maxPacketSamps is the longest audio one packet may carry (120 ms @ 16 kHz): the longest a
+// TOC can declare and the ceiling the client applies when it totals a multiframe envelope.
+const maxPacketSamps = 1920
+
 // SmplDecoderState is the cross-frame decoder state: LSF predictor, previous NLSF,
 // the CELP synthesis state, and the harmonic-postfilter state.
 type SmplDecoderState struct {
@@ -30,7 +34,9 @@ type MlowDecoder struct {
 	state              *SmplDecoderState
 	redundancy         int32
 	droppedUnsupported uint32
-	log                zerolog.Logger
+	// malformed counts multiframe envelopes refused whole (warned at the first and every 100th).
+	malformed uint32
+	log       zerolog.Logger
 }
 
 // NewMlowDecoder allocates a fresh decoder.
@@ -51,34 +57,21 @@ func (d *MlowDecoder) Reset() {
 	d.state = newSmplDecoderState()
 }
 
-// Decode decodes one RTP MLow payload into a 60 ms (960-sample) PCM frame, float in [-1, 1].
+// Decode decodes one RTP MLow payload into PCM, float in [-1, 1]: one 60 ms (960-sample)
+// frame, or every sub-frame of a multiframe envelope in order. A RED payload (the caller
+// sets the redundancy from its payload type, 121) is depacked first, and the main frame it
+// carries may itself be an envelope.
 func (d *MlowDecoder) Decode(payload []byte) []float32 {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/decoder.rs#L54-L72
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/fd85f44e3f62ca9ddea4ad5ad98a884642e6d7f0/wacore/src/voip/mlow/decoder.rs#L181-L210
 	if len(payload) == 0 {
 		d.log.Trace().Msg("decode: empty payload, emitting silence")
 		return make([]float32, opusFrameSamps)
-	}
-	// SplitRed multi-frame container (0x92 <count>), seen in video calls with DTX on:
-	// WhatsApp packs several sequential 60 ms MLow frames into one RTP payload as
-	// length-delimited sub-frames (main last). Without this, meowcaller decoded the raw
-	// container as a bare frame — range-decoding the count/length header bytes as audio →
-	// near-silence/noise (the video-call symptom). Split it and decode every sub-frame in
-	// order, concatenating, so playout matches the RTP timestamp span. This is a different
-	// layout (extra count byte) from red.go's DepackSplitRed.
-	// Source of truth: https://github.com/JotaDev66/WaCalls/blob/2d6a1f666426049a89ef9541414e771acdcf8a16/internal/voip/media/mlow/decoder.go#L66-L93
-	if subs, ok := splitContainer(payload); ok {
-		d.log.Trace().Int("sub_frames", len(subs)).Int("payload_bytes", len(payload)).Msg("decode: 0x92 SplitRed container")
-		var out []float32
-		for _, sf := range subs {
-			out = append(out, d.decodeFrame(sf)...)
-		}
-		return out
 	}
 	d.log.Trace().Int("payload_bytes", len(payload)).Int32("redundancy", d.redundancy).Msg("decode packet")
 	if d.redundancy > 0 {
 		frames, err := DepackSplitRed(payload, d.log)
 		if err != nil {
-			d.log.Debug().Err(err).Int("payload_bytes", len(payload)).Msg("decode: RED depack failed, emitting silence")
+			d.log.Warn().Err(err).Int("payload_bytes", len(payload)).Msg("decode: RED depack failed, emitting silence")
 			return make([]float32, opusFrameSamps)
 		}
 		var main []byte
@@ -86,44 +79,57 @@ func (d *MlowDecoder) Decode(payload []byte) []float32 {
 			main = frames[len(frames)-1].Data // the main (current) frame is last
 		}
 		d.log.Trace().Int("red_frames", len(frames)).Int("main_bytes", len(main)).Msg("decode: RED depacked")
-		return d.decodeFrame(main)
+		return d.decodeInner(main)
+	}
+	return d.decodeInner(payload)
+}
+
+// decodeInner routes one bare MLow payload: a multiframe envelope, or a single frame. The
+// envelope is checked before the TOC is read, since its indicator reads as a SID.
+func (d *MlowDecoder) decodeInner(payload []byte) []float32 {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/fd85f44e3f62ca9ddea4ad5ad98a884642e6d7f0/wacore/src/voip/mlow/decoder.rs#L216-L221
+	if isMultiframe(payload) {
+		return d.decodeMultiframe(payload)
 	}
 	return d.decodeFrame(payload)
 }
 
-// splitContainer parses a 0x92 multi-frame SplitRed container into its sequential
-// sub-frames: 0x92 <count> [ <len> <frame> ]*(count-1) <last frame = rest>. It returns
-// ok=false for anything that is not a well-formed container, so the caller decodes the
-// payload as a bare frame (the marker 0x92 is distinct from the bare-frame TOC bytes).
-//
-// Source of truth: https://github.com/JotaDev66/WaCalls/blob/2d6a1f666426049a89ef9541414e771acdcf8a16/internal/voip/media/mlow/decoder.go#L96-L122
-func splitContainer(p []byte) ([][]byte, bool) {
-	if len(p) < 3 || p[0] != 0x92 {
-		return nil, false
-	}
-	count := int(p[1])
-	if count < 2 || count > 8 {
-		return nil, false
-	}
-	frames := make([][]byte, 0, count)
-	off := 2
-	for i := 0; i < count-1; i++ {
-		if off >= len(p) {
-			return nil, false
+// decodeMultiframe decodes every sub-frame of an envelope, in transmission order, into one
+// contiguous packet (array order is time order). A malformed envelope, or one declaring more
+// than 120 ms, is refused whole as one 60 ms slot of silence.
+func (d *MlowDecoder) decodeMultiframe(payload []byte) []float32 {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/fd85f44e3f62ca9ddea4ad5ad98a884642e6d7f0/wacore/src/voip/mlow/decoder.rs#L228-L275
+	frames, err := splitMultiframe(payload)
+	if err != nil {
+		d.malformed++
+		if d.malformed == 1 || d.malformed%100 == 0 {
+			d.log.Warn().Err(err).Uint32("malformed", d.malformed).Uint8("indicator", payload[0]).
+				Msg("decode: failed to parse a multiframe packet, emitting silence")
 		}
-		flen := int(p[off])
-		off++
-		if off+flen > len(p) {
-			return nil, false
+		return make([]float32, opusFrameSamps)
+	}
+	declared := 0
+	for _, frame := range frames {
+		ms := 0
+		if len(frame) > 0 {
+			ms = max(ParseSmplTOC(frame[0], d.log).FrameMs, 0)
 		}
-		frames = append(frames, p[off:off+flen])
-		off += flen
+		declared += min(max(16*ms, 1), maxPacketSamps)
 	}
-	if off >= len(p) {
-		return nil, false
+	if declared == 0 || declared > maxPacketSamps {
+		d.malformed++
+		if d.malformed == 1 || d.malformed%100 == 0 {
+			d.log.Warn().Uint32("malformed", d.malformed).Int("declared_samples", declared).
+				Msg("decode: multiframe packet past the 120 ms ceiling, emitting silence")
+		}
+		return make([]float32, opusFrameSamps)
 	}
-	frames = append(frames, p[off:])
-	return frames, true
+	d.log.Trace().Int("sub_frames", len(frames)).Int("payload_bytes", len(payload)).Msg("decode: multiframe envelope")
+	out := make([]float32, 0, declared)
+	for _, frame := range frames {
+		out = append(out, d.decodeFrame(frame)...)
+	}
+	return out
 }
 
 func (d *MlowDecoder) decodeFrame(frame []byte) []float32 {

@@ -6,15 +6,21 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/polymorfa/hypermeow/types"
 	"github.com/purpshell/meowcaller/mlow"
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/purpshell/meowcaller/srtp"
 	"github.com/rs/zerolog"
-	"github.com/polymorfa/hypermeow/types"
 )
 
 type participantAudioDecoder interface {
 	Decode([]byte) []float32
+}
+
+// redundantAudioDecoder is a decoder told, per packet, whether the payload is a RED wrapper
+// (MLow's SplitRed payload type) or a bare frame.
+type redundantAudioDecoder interface {
+	SetRedundancy(int)
 }
 
 type decodedParticipantAudio struct {
@@ -869,6 +875,16 @@ func (r *participantReceiveRegistry) DecodeAudio(packet []byte) (decodedParticip
 			Str("participant_id", receiver.participantID).
 			Msg("participant audio failed authentication")
 		return decodedParticipantAudio{}, false
+	}
+	// The packet's payload type says whether it is RED-wrapped; a wrapper decoded as a bare
+	// frame comes out as noise.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/fd85f44e3f62ca9ddea4ad5ad98a884642e6d7f0/wacore/src/voip/engine.rs#L3934-L3937
+	if decoder, ok := receiver.decoder.(redundantAudioDecoder); ok {
+		redundancy := 0
+		if authenticatedHeader.PayloadType == rtp.RtpPayloadTypeMlowRed {
+			redundancy = 1
+		}
+		decoder.SetRedundancy(redundancy)
 	}
 	pcm := receiver.decoder.Decode(payload)
 	return decodedParticipantAudio{

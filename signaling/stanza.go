@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"strconv"
 
-	"github.com/rs/zerolog"
 	waBinary "github.com/polymorfa/hypermeow/binary"
 	"github.com/polymorfa/hypermeow/types"
+	"github.com/rs/zerolog"
 )
 
 // Outbound call-signaling builders (offer/accept/preaccept/transport/relaylatency/
@@ -17,8 +17,12 @@ import (
 // CapabilityOffer is the capability blob for <offer>/<accept> (ver=1).
 var CapabilityOffer = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x13}
 
-// CapabilityVideoOffer is the capability blob observed in WhatsApp video offers.
-var CapabilityVideoOffer = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xfa, 0x13}
+// CapabilityVideoOffer is the capability blob a client places in a video <offer>, byte-matching
+// the vendor engine with the video flag set. The 0xfa byte 5 of one early capture belongs to
+// another platform's offer: against Android it left callees answering a call whose video never
+// rendered.
+// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/fd85f44e3f62ca9ddea4ad5ad98a884642e6d7f0/wacore/src/stanza/call.rs#L622-L629
+var CapabilityVideoOffer = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x53}
 
 // CapabilityPreaccept is the capability blob for <preaccept> (ver=1).
 var CapabilityPreaccept = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x07}
