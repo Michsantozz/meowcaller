@@ -36,7 +36,33 @@ type MlowDecoder struct {
 	droppedUnsupported uint32
 	// malformed counts multiframe envelopes refused whole (warned at the first and every 100th).
 	malformed uint32
+	stats     DecodeStats
 	log       zerolog.Logger
+}
+
+// DecodeStats counts what a decoder was handed over its life, by how each frame was treated.
+// A call whose audio decodes to silence shows here which kind of frame it was made of.
+type DecodeStats struct {
+	Packets     uint32 // payloads handed to Decode
+	Red         uint32 // payloads depacked as RED
+	Multiframe  uint32 // multiframe envelopes
+	Active      uint32 // frames decoded as voice
+	Silent      uint32 // SID or inactive frames
+	StdOpus     uint32 // standard-Opus frames (not decoded)
+	Unsupported uint32 // active frames at an operating point this decoder cannot run
+	Malformed   uint32 // envelopes or RED payloads refused whole
+	// TOC counts the frames by their first byte.
+	TOC map[uint8]uint32
+}
+
+// Stats returns a copy of the decoder's counters.
+func (d *MlowDecoder) Stats() DecodeStats {
+	out := d.stats
+	out.TOC = make(map[uint8]uint32, len(d.stats.TOC))
+	for toc, n := range d.stats.TOC {
+		out.TOC[toc] = n
+	}
+	return out
 }
 
 // NewMlowDecoder allocates a fresh decoder.
@@ -68,9 +94,12 @@ func (d *MlowDecoder) Decode(payload []byte) []float32 {
 		return make([]float32, opusFrameSamps)
 	}
 	d.log.Trace().Int("payload_bytes", len(payload)).Int32("redundancy", d.redundancy).Msg("decode packet")
+	d.stats.Packets++
 	if d.redundancy > 0 {
+		d.stats.Red++
 		frames, err := DepackSplitRed(payload, d.log)
 		if err != nil {
+			d.stats.Malformed++
 			d.log.Warn().Err(err).Int("payload_bytes", len(payload)).Msg("decode: RED depack failed, emitting silence")
 			return make([]float32, opusFrameSamps)
 		}
@@ -89,6 +118,7 @@ func (d *MlowDecoder) Decode(payload []byte) []float32 {
 func (d *MlowDecoder) decodeInner(payload []byte) []float32 {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/fd85f44e3f62ca9ddea4ad5ad98a884642e6d7f0/wacore/src/voip/mlow/decoder.rs#L216-L221
 	if isMultiframe(payload) {
+		d.stats.Multiframe++
 		return d.decodeMultiframe(payload)
 	}
 	return d.decodeFrame(payload)
@@ -102,6 +132,7 @@ func (d *MlowDecoder) decodeMultiframe(payload []byte) []float32 {
 	frames, err := splitMultiframe(payload)
 	if err != nil {
 		d.malformed++
+		d.stats.Malformed++
 		if d.malformed == 1 || d.malformed%100 == 0 {
 			d.log.Warn().Err(err).Uint32("malformed", d.malformed).Uint8("indicator", payload[0]).
 				Msg("decode: failed to parse a multiframe packet, emitting silence")
@@ -118,6 +149,7 @@ func (d *MlowDecoder) decodeMultiframe(payload []byte) []float32 {
 	}
 	if declared == 0 || declared > maxPacketSamps {
 		d.malformed++
+		d.stats.Malformed++
 		if d.malformed == 1 || d.malformed%100 == 0 {
 			d.log.Warn().Uint32("malformed", d.malformed).Int("declared_samples", declared).
 				Msg("decode: multiframe packet past the 120 ms ceiling, emitting silence")
@@ -139,6 +171,10 @@ func (d *MlowDecoder) decodeFrame(frame []byte) []float32 {
 		return make([]float32, opusFrameSamps)
 	}
 	toc := ParseSmplTOC(frame[0], d.log)
+	if d.stats.TOC == nil {
+		d.stats.TOC = make(map[uint8]uint32)
+	}
+	d.stats.TOC[frame[0]]++
 	var outLen int
 	if toc.StdOpus {
 		outLen = 16000 / 1000 * toc.FrameMs
@@ -150,15 +186,18 @@ func (d *MlowDecoder) decodeFrame(frame []byte) []float32 {
 		Bool("voiced", toc.Voiced).Int("frame_ms", toc.FrameMs).Int("sample_rate", toc.SampleRate).
 		Int("out_len", outLen).Msg("decode frame")
 	if toc.StdOpus {
+		d.stats.StdOpus++
 		d.log.Debug().Msg("decode frame: standard-Opus packet, not handled, emitting silence")
 		return make([]float32, outLen)
 	}
 	if toc.SID || !toc.Active {
+		d.stats.Silent++
 		d.log.Trace().Bool("sid", toc.SID).Bool("active", toc.Active).Msg("decode frame: inactive/SID, emitting silence")
 		return make([]float32, outLen)
 	}
 	if toc.SampleRate != 16000 || toc.FrameMs != 60 {
 		d.droppedUnsupported++
+		d.stats.Unsupported++
 		if d.droppedUnsupported == 1 || d.droppedUnsupported%100 == 0 {
 			d.log.Warn().
 				Uint32("dropped", d.droppedUnsupported).
@@ -170,6 +209,7 @@ func (d *MlowDecoder) decodeFrame(frame []byte) []float32 {
 		}
 		return make([]float32, opusFrameSamps)
 	}
+	d.stats.Active++
 	return d.decodeActiveFrame(frame, outLen)
 }
 

@@ -380,6 +380,21 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			unpublishedReceivers = nil
 		}
 	}
+	// What the call's inbound audio was made of, once it ends: a call heard as silence shows
+	// here whether its frames were voice, comfort noise or a kind this decoder does not run.
+	defer func() {
+		for participant, stats := range audioReceivers.AudioDecodeStats() {
+			toc := zerolog.Dict()
+			for b, count := range stats.TOC {
+				toc.Uint32(fmt.Sprintf("0x%02x", b), count)
+			}
+			log.Info().Str("call_id", callID).Str("participant_id", participant).
+				Uint32("packets", stats.Packets).Uint32("red", stats.Red).Uint32("multiframe", stats.Multiframe).
+				Uint32("active", stats.Active).Uint32("silent", stats.Silent).Uint32("std_opus", stats.StdOpus).
+				Uint32("unsupported", stats.Unsupported).Uint32("malformed", stats.Malformed).Dict("toc", toc).
+				Msg("inbound audio decode summary")
+		}
+	}()
 	audioPlayout := newAudioPlayoutBuffer()
 	var audioPlayoutMu sync.Mutex
 	var groupMixing atomic.Bool

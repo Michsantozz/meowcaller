@@ -17,6 +17,26 @@ type participantAudioDecoder interface {
 	Decode([]byte) []float32
 }
 
+// audioDecodeStats is a decoder that counts what it was handed (mlow.DecodeStats).
+type audioDecodeStats interface {
+	Stats() mlow.DecodeStats
+}
+
+// AudioDecodeStats returns each participant's decode counters, keyed by participant id.
+func (r *participantReceiveRegistry) AudioDecodeStats() map[string]mlow.DecodeStats {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]mlow.DecodeStats)
+	for _, receiver := range r.bySSRC {
+		receiver.mu.Lock()
+		if decoder, ok := receiver.decoder.(audioDecodeStats); ok {
+			out[receiver.participantID] = decoder.Stats()
+		}
+		receiver.mu.Unlock()
+	}
+	return out
+}
+
 // redundantAudioDecoder is a decoder told, per packet, whether the payload is a RED wrapper
 // (MLow's SplitRed payload type) or a bare frame.
 type redundantAudioDecoder interface {
