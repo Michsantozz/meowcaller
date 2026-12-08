@@ -53,6 +53,11 @@ type engineCall struct {
 	creator types.JID // call-creator JID (for accept/relaylatency)
 	from    types.JID // the <call> "from" — where stanzas are addressed
 
+	// A 1:1 call we placed sends its own <relaylatency> (on the offer ack) and <transport>
+	// (on the callee's accept) once each (engine_caller_signal.go).
+	callerRelayLatencySent bool
+	callerTransportSent    bool
+
 	direction         CallDirection
 	codec             AudioCodec   // audio codec for this call, selected from voip_settings (MLow default)
 	localVideo        bool         // this client is sending, or has requested to send, video
@@ -950,6 +955,7 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 	}
 	e.mu.Unlock()
 	e.dismissRingingSiblings(ev.CallID, m.creator, ev.From, siblings)
+	e.sendCallerTransport(ev.CallID, ev.From, m.creator)
 	if rekeyPeer != nil {
 		if err := rekeyPeer(answeringPeer); err != nil {
 			e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Str("peer_lid", answeringPeer).Msg("failed to rekey media to answering device")
@@ -1128,6 +1134,7 @@ func (e *engine) onCallAck(ack *waBinary.Node) {
 		e.applyVoipSettingsCodec(m, ack, callID)
 	}
 	e.mu.Unlock()
+	e.sendCallerRelayLatency(callID, ack, r)
 	e.onRelay(callID, ack)
 }
 
