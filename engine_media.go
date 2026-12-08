@@ -380,9 +380,10 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			unpublishedReceivers = nil
 		}
 	}
-	// What the call's inbound audio was made of, once it ends: a call heard as silence shows
-	// here whether its frames were voice, comfort noise or a kind this decoder does not run.
-	defer func() {
+	// What the call's inbound audio is made of, logged early in the call and then now and
+	// again: a call heard as silence shows here whether its frames were voice, comfort noise or
+	// a kind this decoder does not run.
+	logDecodeSummary := func() {
 		for participant, stats := range audioReceivers.AudioDecodeStats() {
 			toc := zerolog.Dict()
 			for b, count := range stats.TOC {
@@ -394,7 +395,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				Uint32("unsupported", stats.Unsupported).Uint32("malformed", stats.Malformed).Dict("toc", toc).
 				Msg("inbound audio decode summary")
 		}
-	}()
+	}
 	audioPlayout := newAudioPlayoutBuffer()
 	var audioPlayoutMu sync.Mutex
 	var groupMixing atomic.Bool
@@ -1197,6 +1198,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			log.Info().Msg("first RTP decoded from relay, inbound audio flowing")
 			e.c.diag.Emit("meta", map[string]any{"event": "first_rtp_in", "call_id": callID})
 			e.onFirstInboundRTP(callID, call)
+		}
+		if rtpIn == 40 || rtpIn%500 == 0 {
+			logDecodeSummary()
 		}
 	}
 }
