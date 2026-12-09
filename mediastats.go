@@ -37,6 +37,16 @@ type MediaStats struct {
 	// relay, from the report's LSR/DLSR. HasRTT is false while unknown.
 	HasRTT bool
 	RTTMs  float64
+
+	// As reported by the peer's device about the video we send (its reception report
+	// about our video stream). HasRemoteVideo is false until the first one arrives: a
+	// call without video on our side, or a peer that reports the audio only. The voice's
+	// packets are small and get through a link the video's do not, so a sender that
+	// sizes its video by the voice's report alone never sees the video's loss.
+	HasRemoteVideo          bool
+	RemoteVideoUpdatedAt    time.Time
+	RemoteVideoPacketsLost  int64
+	RemoteVideoFractionLost float64
 }
 
 // MediaStats returns the latest network quality of the call's audio.
@@ -91,6 +101,20 @@ func (c *Call) updateRemoteMediaStats(now time.Time, r rtp.RtcpReceptionReport) 
 		c.stats.HasRTT = true
 		c.stats.RTTMs = rtt
 	}
+}
+
+// updateRemoteVideoStats records the peer's reception report about our video, which
+// arrived at now.
+func (c *Call) updateRemoteVideoStats(now time.Time, r rtp.RtcpReceptionReport) {
+	if c == nil {
+		return
+	}
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	c.stats.HasRemoteVideo = true
+	c.stats.RemoteVideoUpdatedAt = now
+	c.stats.RemoteVideoPacketsLost = int64(r.CumulativeLost)
+	c.stats.RemoteVideoFractionLost = float64(r.FractionLost) / 256
 }
 
 // rtpUnitsToMs converts an RTCP jitter (in RTP timestamp units of the audio clock) to milliseconds.

@@ -848,7 +848,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	}()
 
 	buf := make([]byte, 1500)
-	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, groupForwardingInvalid uint64
+	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, videoReportsIn, groupForwardingInvalid uint64
 	// Payload types dropped as unknown, warned once each: a peer sending its audio on a type
 	// we do not decode leaves the call silent and unanswered with nothing else in the logs.
 	unknownPayloadTypes := make(map[uint8]bool)
@@ -941,6 +941,12 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			if report, ok := rtp.ParseReceptionReportFor(plain, ssrc); ok {
 				call.updateRemoteMediaStats(time.Now(), report)
+			}
+			if report, ok := rtp.ParseReceptionReportFor(plain, videoSelfSsrc); ok {
+				call.updateRemoteVideoStats(time.Now(), report)
+				if videoReportsIn++; videoReportsIn == 1 {
+					log.Info().Uint8("fraction_lost", report.FractionLost).Msg("first peer reception report about our video")
+				}
 			}
 			e.c.diag.Emit("rtcp", map[string]any{
 				"event": "in", "ssrc": senderSsrc, "index": index,
