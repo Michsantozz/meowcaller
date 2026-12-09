@@ -944,8 +944,12 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			if report, ok := rtp.ParseReceptionReportFor(plain, videoSelfSsrc); ok {
 				call.updateRemoteVideoStats(time.Now(), report)
-				if videoReportsIn++; videoReportsIn == 1 {
-					log.Info().Uint8("fraction_lost", report.FractionLost).Msg("first peer reception report about our video")
+				// The first one, then one in five (about every 8 s): what the peer says it lost of our video.
+				if videoReportsIn++; videoReportsIn%5 == 1 {
+					log.Info().Uint64("reports", videoReportsIn).Uint8("fraction_lost", report.FractionLost).
+						Int32("cumulative_lost", report.CumulativeLost).Uint32("highest_seq", report.ExtendedHighestSequence).
+						Uint32("receive_rate_bps", report.ReceiveRateBps).
+						Msg("peer reception report about our video")
 				}
 			}
 			e.c.diag.Emit("rtcp", map[string]any{
