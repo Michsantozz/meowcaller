@@ -223,3 +223,46 @@ func TestMediaSrtcpReceiverRekeysForAnsweringDevice(t *testing.T) {
 		t.Fatal("rekeyed SRTCP receiver rejected answering-device report")
 	}
 }
+
+func TestVideoSenderFollowsItsVideoWithFECOnItsOwnStream(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	sender := &videoSender{
+		pipe:             pipe,
+		stream:           rtp.NewVideoRtpStream(0x55667788, 4500),
+		active:           true,
+		keyframeRequired: true,
+		fec:              newVideoFECStream(0x0badf00d, rtp.DefaultVideoFECConfig()),
+	}
+	// A 40 KB keyframe: a few dozen packets, cut into spans of two interleaved groups.
+	idr := append([]byte{0, 0, 0, 1, 0x67, 0x42, 0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 6, 0xe2, 0, 0, 0, 1, 0x65}, make([]byte, 40_000)...)
+	packets := sender.protectAccessUnit(idr, 50*time.Millisecond)
+	video, repair := 0, 0
+	lastRepairSeq := uint16(0)
+	for i, packet := range packets {
+		header, ok := rtp.ParseRtpHeader(packet)
+		if !ok {
+			t.Fatalf("packet %d is not RTP", i)
+		}
+		switch header.PayloadType {
+		case rtp.RtpPayloadTypeH264:
+			video++
+		case rtp.RtpPayloadTypeVideoFEC:
+			repair++
+			if header.Ssrc != 0x0badf00d || !header.Marker {
+				t.Fatalf("repair packet %d: ssrc %#x marker %v", i, header.Ssrc, header.Marker)
+			}
+			if header.SequenceNumber != lastRepairSeq+1 {
+				t.Fatalf("repair packet %d has sequence %d after %d", i, header.SequenceNumber, lastRepairSeq)
+			}
+			lastRepairSeq = header.SequenceNumber
+		default:
+			t.Fatalf("packet %d has payload type %d", i, header.PayloadType)
+		}
+	}
+	if video < 16 || repair == 0 || repair*2 > video {
+		t.Fatalf("%d video packets and %d repair packets", video, repair)
+	}
+}

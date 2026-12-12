@@ -696,7 +696,14 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	vsender := &videoSender{
 		pipe: txVideoPipe, stream: rtp.NewVideoRtpStream(videoSelfSsrc, defaultVideoRtpStepSamples),
 		ch: ch, ssrc: videoSelfSsrc, callID: callID, keyframeRequired: true,
-		log: log, diag: e.c.diag,
+		log: log, diag: e.c.diag, epoch: time.Now(),
+	}
+	// An iPhone never asks for a retransmission: without FEC any lost packet freezes its picture
+	// until the next keyframe.
+	if videoFECSsrc, fecErr := rtp.DeriveWasmParticipantSsrc(callID, selfParticipantID, rtp.VideoFECSlotWord, log); fecErr == nil {
+		vsender.fec = newVideoFECStream(videoFECSsrc, rtp.DefaultVideoFECConfig())
+	} else {
+		log.Warn().Err(fecErr).Msg("video FEC stream has no SSRC; video goes out without FEC")
 	}
 	txAppDataPipe, err := NewMediaPipeline(callKey, selfLID, peerLID, appDataSelfSsrc, FrameSamples, WithLogger(log))
 	if err != nil {
@@ -944,6 +951,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			if report, ok := rtp.ParseReceptionReportFor(plain, videoSelfSsrc); ok {
 				call.updateRemoteVideoStats(time.Now(), report)
+				vsender.observeLoss(report.FractionLost)
 				// The first one, then one in five (about every 8 s): what the peer says it lost of our video.
 				if videoReportsIn++; videoReportsIn%5 == 1 {
 					log.Info().Uint64("reports", videoReportsIn).Uint8("fraction_lost", report.FractionLost).
@@ -1369,8 +1377,30 @@ type videoSender struct {
 	active           bool
 	sendGated        bool
 	keyframeRequired bool
-	log              zerolog.Logger
-	diag             *diag.Recorder
+	// fec is the video's forward error correction stream; nil sends none (tests, group calls).
+	fec *videoFECStream
+	// paceMu serializes whole sends, so a paced access unit's packets leave in order while mu
+	// stays free for the gates; the pacer and its clock are guarded by it.
+	paceMu sync.Mutex
+	pacer  videoPacer
+	epoch  time.Time
+	log    zerolog.Logger
+	diag   *diag.Recorder
+}
+
+// videoFECStream is our video's FEC stream: an SSRC, sequence numbers and rollover counter of
+// its own, under the video's send keys. Guarded by the sender's mu.
+type videoFECStream struct {
+	sender *rtp.VideoFECSender
+	ssrc   uint32
+	seq    uint16
+	roc    srtp.RocTracker
+	sent   uint64
+}
+
+func newVideoFECStream(ssrc uint32, config rtp.VideoFECConfig) *videoFECStream {
+	// Sequence numbers start at 1, as the peer's own FEC streams number theirs.
+	return &videoFECStream{sender: rtp.NewVideoFECSender(config), ssrc: ssrc, seq: 1}
 }
 
 type mediaSrtcpSender struct {
@@ -1528,11 +1558,17 @@ func (vs *videoSender) protectAccessUnitLocked(au []byte, duration time.Duration
 		mediaFrameInfo = rtp.VideoMediaFrameInfoIDR
 	}
 	packets := make([][]byte, 0, len(payloads))
+	if vs.fec != nil {
+		vs.fec.sender.BeginAccessUnit(len(payloads))
+	}
 	for i, payload := range payloads {
 		header := vs.stream.NextPacket(i == len(payloads)-1, mediaFrameInfo)
 		packet, err := vs.pipe.ProtectRTP(&header, payload)
 		if err == nil {
 			packets = append(packets, packet)
+			// The repair packets go right behind the packet that closes their span, so they
+			// reach the peer while the picture they can repair is still being assembled.
+			packets = vs.appendRepairsLocked(packets, &header, payload)
 			if captureWire {
 				headerBytes := rtp.EncodeRtpHeader(&header)
 				_, extension, _ := rtp.RtpExtensionProfileAndData(headerBytes)
@@ -1567,7 +1603,43 @@ func (vs *videoSender) disable() {
 	vs.active = false
 	vs.sendGated = false
 	vs.keyframeRequired = true
+	if vs.fec != nil {
+		vs.fec.sender.Reset()
+	}
 	vs.mu.Unlock()
+}
+
+// observeLoss takes the fraction (in 256ths) of our video the peer's latest report lost, which
+// picks how much FEC follows the video.
+func (vs *videoSender) observeLoss(fractionLost uint8) {
+	vs.mu.Lock()
+	if vs.fec != nil {
+		vs.fec.sender.ObserveLoss(fractionLost)
+	}
+	vs.mu.Unlock()
+}
+
+// appendRepairsLocked folds one video packet into the FEC stream and appends the repair packets
+// of the span it closed, if any.
+func (vs *videoSender) appendRepairsLocked(packets [][]byte, header *rtp.RtpHeader, payload []byte) [][]byte {
+	fec := vs.fec
+	if fec == nil {
+		return packets
+	}
+	plain := append(rtp.EncodeRtpHeader(header), payload...)
+	for _, repair := range fec.sender.Push(plain) {
+		seq := fec.seq
+		fec.seq++
+		packet, err := vs.pipe.ProtectRepair(rtp.EncodeVideoFECHeader(header, fec.ssrc, seq), fec.ssrc, seq, fec.roc.Advance(seq), repair)
+		if err != nil {
+			continue
+		}
+		if fec.sent++; fec.sent == 1 {
+			vs.log.Info().Uint32("ssrc", fec.ssrc).Int("group", fec.sender.GroupSize()).Msg("first video FEC packet built, repair follows the video")
+		}
+		packets = append(packets, packet)
+	}
+	return packets
 }
 
 func (vs *videoSender) requestKeyframe() {
@@ -1582,24 +1654,38 @@ func (vs *videoSender) send(au []byte, duration time.Duration) {
 	if vs == nil || len(au) == 0 {
 		return
 	}
+	vs.paceMu.Lock()
+	defer vs.paceMu.Unlock()
 	vs.mu.Lock()
-	defer vs.mu.Unlock()
-	if vs.ch == nil {
+	ch := vs.ch
+	if ch == nil {
+		vs.mu.Unlock()
 		return
 	}
 	packets := vs.protectAccessUnitLocked(au, duration)
+	vs.mu.Unlock()
 	if len(packets) == 0 {
 		return
 	}
+	// Paced outside mu: a keyframe's tail may wait tens of milliseconds, and the gates and the
+	// peer's keyframe requests must not wait with it. Audio has its own sender and never does.
 	sent := 0
 	wireBytes := 0
 	for _, pkt := range packets {
-		if _, err := vs.ch.Send(pkt); err != nil {
-			return
+		now := time.Since(vs.epoch)
+		if wait := vs.pacer.wait(now); wait > 0 {
+			time.Sleep(wait)
+			now = time.Since(vs.epoch)
 		}
+		if _, err := ch.Send(pkt); err != nil {
+			break
+		}
+		vs.pacer.record(now, len(pkt))
 		sent++
 		wireBytes += len(pkt)
 	}
+	vs.mu.Lock()
+	defer vs.mu.Unlock()
 	frame := vs.frame
 	if sent > 0 {
 		vs.frame++

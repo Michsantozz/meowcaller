@@ -319,6 +319,22 @@ func (p *MediaPipeline) ProtectRTP(header *rtp.RtpHeader, payload []byte) ([]byt
 	return out, nil
 }
 
+// ProtectRepair protects one video FEC packet (rtp.EncodeVideoFECHeader, then a repair payload)
+// of a stream with its own SSRC, sequence numbers and rollover counter, under the video's send
+// keys: the peer authenticates every one of our streams with them. It is not counted in the
+// Sender Report, which describes the video.
+func (p *MediaPipeline) ProtectRepair(header []byte, ssrc uint32, seq uint16, roc uint32, payload []byte) ([]byte, error) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/15d30b5/wacore/src/voip/session.rs#L1389-L1428
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	encrypted, err := srtp.CryptPayload(&p.sendKeys, ssrc, seq, roc, payload)
+	if err != nil {
+		return nil, err
+	}
+	packet := append(append(make([]byte, 0, len(header)+len(encrypted)), header...), encrypted...)
+	return srtp.AppendWarpMITag(p.sendKeys.AuthKey[:], packet, roc, p.warpMITagLen), nil
+}
+
 // SenderStats snapshots the counters used by an RTCP Sender Report.
 func (p *MediaPipeline) SenderStats() rtp.RtcpSenderStats {
 	return rtp.RtcpSenderStats{
