@@ -858,7 +858,11 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	vsender := &videoSender{
 		pipe: txVideoPipe, stream: rtp.NewVideoRtpStream(videoSelfSsrc, defaultVideoRtpStepSamples),
 		ch: ch, ssrc: videoSelfSsrc, callID: callID, keyframeRequired: true,
-		log: log, diag: e.c.diag, epoch: time.Now(),
+		backlog: ch.SendBacklog,
+		log:     log, diag: e.c.diag, epoch: time.Now(),
+	}
+	if call != nil {
+		vsender.askKeyframe = call.requestVideoKeyframe
 	}
 	// An iPhone never asks for a retransmission: without FEC any lost packet freezes its picture
 	// until the next keyframe.
@@ -1722,6 +1726,13 @@ type videoSender struct {
 	active           bool
 	sendGated        bool
 	keyframeRequired bool
+	// backlog reads the relay channel's send backlog and askKeyframe asks the application's
+	// encoder for an IDR; congested and shed follow a stretch in which the backlog held our
+	// video back (shedForCongestion). nil backlog never sheds (tests).
+	backlog     func() uint64
+	askKeyframe func()
+	congested   bool
+	shed        uint64
 	// fec is the video's forward error correction stream; nil sends none (tests, group calls).
 	fec *videoFECStream
 	// paceMu serializes whole sends, so a paced access unit's packets leave in order while mu
@@ -2013,6 +2024,46 @@ func passOnPeerKeyframeRequest(vs *videoSender, call *Call) bool {
 	return true
 }
 
+// videoCongestionBytes is the relay channel's send backlog past which our video waits: WhatsApp's
+// own vid_rc.sctp_buffer_high_threshold_bytes.
+// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/driver.rs#L577-L604
+const videoCongestionBytes = 15_000
+
+// shedForCongestion says whether an access unit about to go out is dropped because the relay
+// channel is backed up, and whether the encoder is asked for a keyframe now. Audio shares the
+// channel: every byte of video queued behind the backlog delays the voice by as much, so while
+// it lasts the video is dropped whole, keyframes included, and the voice keeps the link. A delta
+// decoded across a dropped unit is garbage, so the video then waits for an IDR, asked for once
+// the backlog has drained. The caller holds vs.mu.
+func (vs *videoSender) shedForCongestion() (drop, askKeyframe bool) {
+	if vs.backlog == nil || !vs.active || vs.sendGated {
+		return false, false
+	}
+	if backlog := vs.backlog(); backlog > videoCongestionBytes {
+		if !vs.congested {
+			vs.congested = true
+			vs.log.Warn().Uint64("backlog_bytes", backlog).Msg("relay channel backed up; video waits so the voice keeps the link")
+		}
+		vs.shed++
+		vs.keyframeRequired = true
+		if vs.fec != nil {
+			// A repair that spans a dropped unit repairs nothing.
+			vs.fec.sender.Reset()
+		}
+		return true, false
+	}
+	if !vs.congested {
+		return false, false
+	}
+	vs.congested = false
+	vs.log.Info().Uint64("access_units_dropped", vs.shed).Msg("relay channel drained; video resumes on the next keyframe")
+	vs.diag.Emit("video_out", map[string]any{
+		"event": "congestion_shed", "call_id": vs.callID, "access_units_dropped": vs.shed,
+	})
+	vs.shed = 0
+	return false, true
+}
+
 // send fragments one Annex-B access unit into PT-97 RTP packets (marker on the last) and
 // sends them to the relay.
 func (vs *videoSender) send(au []byte, duration time.Duration) {
@@ -2027,8 +2078,16 @@ func (vs *videoSender) send(au []byte, duration time.Duration) {
 		vs.mu.Unlock()
 		return
 	}
-	packets := vs.protectAccessUnitLocked(au, duration)
+	drop, askKeyframe := vs.shedForCongestion()
+	ask := vs.askKeyframe
+	var packets [][]byte
+	if !drop {
+		packets = vs.protectAccessUnitLocked(au, duration)
+	}
 	vs.mu.Unlock()
+	if askKeyframe && ask != nil {
+		ask()
+	}
 	if len(packets) == 0 {
 		return
 	}

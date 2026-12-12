@@ -266,3 +266,39 @@ func TestVideoSenderFollowsItsVideoWithFECOnItsOwnStream(t *testing.T) {
 		t.Fatalf("%d video packets and %d repair packets", video, repair)
 	}
 }
+
+func TestVideoWaitsWhileTheRelayChannelIsBackedUp(t *testing.T) {
+	backlog := uint64(videoCongestionBytes + 1)
+	vs := &videoSender{active: true, backlog: func() uint64 { return backlog }}
+
+	if drop, ask := vs.shedForCongestion(); !drop || ask {
+		t.Fatalf("backed up: (drop, ask) = (%v, %v), want (true, false)", drop, ask)
+	}
+	if !vs.keyframeRequired {
+		t.Fatal("video dropped for congestion does not wait for a keyframe")
+	}
+	if drop, ask := vs.shedForCongestion(); !drop || ask {
+		t.Fatalf("still backed up: (drop, ask) = (%v, %v), want (true, false)", drop, ask)
+	}
+
+	// Drained: the next unit asks the encoder for a keyframe, once.
+	backlog = videoCongestionBytes
+	if drop, ask := vs.shedForCongestion(); drop || !ask {
+		t.Fatalf("drained: (drop, ask) = (%v, %v), want (false, true)", drop, ask)
+	}
+	if drop, ask := vs.shedForCongestion(); drop || ask {
+		t.Fatalf("clear: (drop, ask) = (%v, %v), want (false, false)", drop, ask)
+	}
+}
+
+func TestVideoThatIsOffIsNotShed(t *testing.T) {
+	for _, vs := range []*videoSender{
+		{backlog: func() uint64 { return videoCongestionBytes + 1 }},
+		{active: true, sendGated: true, backlog: func() uint64 { return videoCongestionBytes + 1 }},
+		{active: true},
+	} {
+		if drop, ask := vs.shedForCongestion(); drop || ask {
+			t.Fatalf("(drop, ask) = (%v, %v), want (false, false)", drop, ask)
+		}
+	}
+}

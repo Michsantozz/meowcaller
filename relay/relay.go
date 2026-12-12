@@ -128,6 +128,13 @@ func (c *RelayMediaChannel) Recv(buf []byte) (int, error) {
 	return n, nil
 }
 
+// SendBacklog is how many bytes written to the channel still wait to leave. The channel neither
+// retransmits nor pushes back, so it only grows while more is sent than the link takes, and
+// every packet queued behind it, audio included, arrives that much later.
+func (c *RelayMediaChannel) SendBacklog() uint64 {
+	return c.dc.BufferedAmount()
+}
+
 // SetReadDeadline makes a Recv still blocked at t return an error wrapping
 // os.ErrDeadlineExceeded; the zero time clears it. Once the deadline has passed, every Recv
 // fails at once until SetReadDeadline is called again, with a new deadline or the zero time.
