@@ -314,6 +314,103 @@ func ParseWhatsappMediaTimeOffset(data []byte) (int16, bool) {
 	return 0, false
 }
 
+const (
+	// RFC8285OneByteExtensionProfile is RFC 8285's one-byte header extension profile. WhatsApp's own
+	// stack registers its one-byte element parser under it as well as under
+	// WhatsappRtpExtensionProfile.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L331-L333
+	RFC8285OneByteExtensionProfile uint16 = 0xbede
+	// WhatsappRtpExtensionAudioPiggybackID is the one-byte extension element of WhatsApp's audio
+	// piggyback (`AP` in its extender table). Two bytes, big-endian: how many bytes at the start of
+	// the RTP payload are the packet's own media. Whatever follows them is a complete audio RTP
+	// packet, header and payload with no tag of its own, that the sender's audio stream handed to
+	// this packet instead of sending it alone. A WhatsApp client does this in video calls: its video
+	// encoder takes the next queued audio packet onto each video and video FEC packet, and only
+	// audio that finds no carrier within a timeout goes out on its own. The receiver splits it back
+	// off once the outer packet authenticates and decrypts.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L335-L344
+	WhatsappRtpExtensionAudioPiggybackID uint8 = 7
+)
+
+// ParseWhatsappAudioPiggybackOffset reads the payload offset at which a piggybacked audio packet
+// starts, as the packet's header states it; ok is false when the packet has no audio piggyback
+// element. The header is in the clear, so this can be read before decryption, but the offset only
+// means something for an authenticated packet. A truncated element ends the scan, and the reserved
+// id 15 stops it as RFC 8285 says.
+func ParseWhatsappAudioPiggybackOffset(data []byte) (int, bool) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L346-L377
+	profile, ext, ok := RtpExtensionProfileAndData(data)
+	if !ok || (profile != WhatsappRtpExtensionProfile && profile != RFC8285OneByteExtensionProfile) {
+		return 0, false
+	}
+	for offset := 0; offset < len(ext); {
+		header := ext[offset]
+		offset++
+		id := header >> 4
+		if id == 0 {
+			continue
+		}
+		if id == 15 {
+			break
+		}
+		length := int(header&0x0f) + 1
+		if offset+length > len(ext) {
+			break
+		}
+		value := ext[offset : offset+length]
+		offset += length
+		if id == WhatsappRtpExtensionAudioPiggybackID && length == 2 {
+			return int(binary.BigEndian.Uint16(value)), true
+		}
+	}
+	return 0, false
+}
+
+// SplitWhatsappAudioPiggyback splits a piggybacked audio packet off payload, the decrypted payload
+// of packet (only packet's header is read). media is the packet's own media and audio the whole
+// audio RTP packet; both share payload's storage, which must not be modified while they are in
+// use. Like the receiver in WhatsApp's own stack, an offset of zero, or one that leaves no audio
+// behind it, is not a piggyback: ok is false and media is payload whole. RTP padding, when the
+// outer packet has the P bit, belongs to the media part and is removed from its end.
+func SplitWhatsappAudioPiggyback(packet, payload []byte) (media, audio []byte, ok bool) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L379-L399
+	offset, found := ParseWhatsappAudioPiggybackOffset(packet)
+	if !found || offset == 0 || offset >= len(payload) {
+		return payload, nil, false
+	}
+	media, audio = payload[:offset:offset], payload[offset:]
+	if packet[0]&0x20 != 0 && len(media) > 0 {
+		if padding := int(media[len(media)-1]); padding <= len(media) {
+			end := len(media) - padding
+			media = media[:end:end]
+		}
+	}
+	return media, audio, true
+}
+
+// PlainRtpPayload is the payload of a plain (unprotected) RTP packet: after the fixed header, the
+// CSRCs and the extension block, without RTP padding. ok is false for a packet with no payload
+// left.
+func PlainRtpPayload(packet []byte) ([]byte, bool) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L421-L431
+	headerLen, ok := RtpHeaderByteLength(packet)
+	if !ok {
+		return nil, false
+	}
+	payload := packet[headerLen:]
+	if packet[0]&0x20 != 0 {
+		if len(payload) == 0 {
+			return nil, false
+		}
+		padding := int(payload[len(payload)-1])
+		if padding > len(payload) {
+			return nil, false
+		}
+		payload = payload[:len(payload)-padding]
+	}
+	return payload, len(payload) > 0
+}
+
 // IsRtpVersion2 reports a version-2 RTP packet.
 func IsRtpVersion2(data []byte) bool {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/rtp.rs#L129-L131

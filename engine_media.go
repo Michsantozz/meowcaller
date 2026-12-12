@@ -1,6 +1,7 @@
 package meowcaller
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -45,6 +46,10 @@ type videoReceiveState struct {
 	// participant is who the latest packet authenticated as (its Payload unset), for the access
 	// units a repair packet or a hold expiry completes.
 	participant unprotectedParticipantMedia
+	// recoveredAudio is the audio piggybacked on packets rebuilt from repair packets, oldest first,
+	// not yet taken. A received packet's audio is handed over when it arrives; a rebuilt one's
+	// exists only once reassembly reads the packet.
+	recoveredAudio [][]byte
 }
 
 // receivedVideoFrame is one access unit reassembly completed, with its own RTP timestamp.
@@ -70,7 +75,9 @@ func (s *videoReceiveState) release(nowMs uint64, held bool, sequence uint16, pl
 // reassemble pushes released packets into reassembly, in order. orientationChanged runs for a
 // packet whose frame information turns the picture, before the access unit it closes is handed
 // on; onFrame runs for each completed access unit. It reports whether reassembly lost a picture,
-// so a keyframe is due.
+// so a keyframe is due. Only a packet's own media is reassembled: an audio packet piggybacked
+// behind it, read as the tail of an H.264 unit, corrupts the slice it lands on. A rebuilt
+// packet's audio is kept for takeRecoveredAudio.
 func (s *videoReceiveState) reassemble(released []rtp.ReleasedPacket, orientationChanged func(rtp.VideoRtpExtension), onFrame func(receivedVideoFrame)) bool {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/session.rs#L1547-L1584
 	recoveryNeeded := false
@@ -91,9 +98,13 @@ func (s *videoReceiveState) reassemble(released []rtp.ReleasedPacket, orientatio
 				}
 			}
 		}
+		media, audio, carried := rtp.SplitWhatsappAudioPiggyback(packet.Packet, packet.Packet[headerLen:])
+		if carried && packet.Rebuilt {
+			s.recoveredAudio = append(s.recoveredAudio, bytes.Clone(audio))
+		}
 		offset, hasOffset := rtp.ParseWhatsappMediaTimeOffset(packet.Packet)
 		frame, timestamp, complete, recovery := s.assembler.PushWithTimeOffset(
-			header.SequenceNumber, header.Timestamp, offset, hasOffset, header.Marker, packet.Packet[headerLen:],
+			header.SequenceNumber, header.Timestamp, offset, hasOffset, header.Marker, media,
 		)
 		recoveryNeeded = recoveryNeeded || recovery
 		if complete && onFrame != nil {
@@ -110,6 +121,68 @@ func (s *videoReceiveState) reassemble(released []rtp.ReleasedPacket, orientatio
 func videoKeyframeDue(holdStats rtp.InboundFECStats, recoveryNeeded bool) bool {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/engine.rs#L3481-L3499
 	return recoveryNeeded || holdStats.GapsSkipped > 0
+}
+
+// takeRecoveredAudio returns the audio piggybacked on packets rebuilt from repair packets since
+// the last call, oldest first.
+func (s *videoReceiveState) takeRecoveredAudio() [][]byte {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/session.rs#L1432-L1436
+	recovered := s.recoveredAudio
+	s.recoveredAudio = nil
+	return recovered
+}
+
+// carriedAudioPacket is one audio RTP packet the peer carried on another of its packets;
+// recovered marks one that rode on a packet rebuilt from a repair packet.
+type carriedAudioPacket struct {
+	packet    []byte
+	recovered bool
+}
+
+// sequenceCarriedAudio orders what one arrival hands the audio path: the audio of rebuilt carriers
+// (recovered, oldest first), with the arriving carrier's own audio (carrier, nil if none) put in
+// front of the first of them it is not newer than in the same stream, or last.
+func sequenceCarriedAudio(recovered [][]byte, carrier []byte) []carriedAudioPacket {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/engine.rs#L3585-L3612
+	out := make([]carriedAudioPacket, 0, len(recovered)+1)
+	for _, audio := range recovered {
+		if carrier != nil {
+			current, currentOK := rtp.ParseRtpHeader(carrier)
+			rebuilt, rebuiltOK := rtp.ParseRtpHeader(audio)
+			if currentOK && rebuiltOK && current.Ssrc == rebuilt.Ssrc && int32(current.Timestamp-rebuilt.Timestamp) <= 0 {
+				out = append(out, carriedAudioPacket{packet: carrier})
+				carrier = nil
+			}
+		}
+		out = append(out, carriedAudioPacket{packet: audio, recovered: true})
+	}
+	if carrier != nil {
+		out = append(out, carriedAudioPacket{packet: carrier})
+	}
+	return out
+}
+
+// audioTimestampWatermark is the newest RTP timestamp handed to the audio path, per stream.
+type audioTimestampWatermark map[uint32]uint32
+
+func (w audioTimestampWatermark) observe(ssrc, timestamp uint32) {
+	if latest, ok := w[ssrc]; ok && int32(timestamp-latest) <= 0 {
+		return
+	}
+	w[ssrc] = timestamp
+}
+
+// behind reports whether an audio packet is at or before the newest audio of its stream already
+// handed on. Replay protection accepts an unseen older packet, but the decoder and the playout
+// cannot put it in front of audio already played, so audio rebuilt that late is not played.
+func (w audioTimestampWatermark) behind(packet []byte) bool {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/engine.rs#L3614-L3626
+	header, ok := rtp.ParseRtpHeader(packet)
+	if !ok {
+		return false
+	}
+	latest, seen := w[header.Ssrc]
+	return seen && int32(header.Timestamp-latest) <= 0
 }
 
 // maybeStartMedia launches the media loop for callID once both the callKey and the relay
@@ -933,6 +1006,10 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	// Payload types dropped as unknown, warned once each: a peer sending its audio on a type
 	// we do not decode leaves the call silent and unanswered with nothing else in the logs.
 	unknownPayloadTypes := make(map[uint8]bool)
+	// The same for audio the peer carried on its video, which never reaches the check above.
+	unknownCarriedPayloadTypes := make(map[uint8]bool)
+	// Audio packets the peer carried on its video and video FEC packets that went to playout.
+	var carriedAudioIn uint64
 	// What holding the peer's video behind gaps and rebuilding it from its repair packets did
 	// over the call, logged with the inbound audio decode summary.
 	var videoFECTotals rtp.InboundFECStats
@@ -940,6 +1017,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		t := videoFECTotals
 		log.Info().Str("call_id", callID).
 			Uint64("video_packets", vidIn).Uint64("repair_packets", videoFECIn).Uint64("frames_written", videoFrameIn).
+			Uint64("piggybacked_audio", carriedAudioIn).
 			Uint32("held", t.PacketsHeld).Uint32("filled_late", t.PacketsFilledLate).
 			Uint32("recovered", t.PacketsRecovered).Uint32("gaps_skipped", t.GapsSkipped).
 			Uint32("packets_skipped", t.PacketsSkipped).Uint32("late_dropped", t.PacketsLate).
@@ -948,10 +1026,103 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			Uint32("repairs_late", t.RepairsLate).Uint32("recovered_rejected", t.RecoveredRejected).
 			Msg("inbound video FEC summary")
 	}
+	// The newest audio timestamp handed on per stream, which audio rebuilt late must be ahead of.
+	audioWatermark := make(audioTimestampWatermark)
+	// handAudioOn takes one decoded audio packet of the peer's, standalone or carried on another of
+	// its packets, through reception statistics, diagnostics and playout. header is the audio
+	// packet's own.
+	handAudioOn := func(audio decodedParticipantAudio, header rtp.RtpHeader, carried bool) {
+		audioWatermark.observe(audio.SSRC, audio.Timestamp)
+		audioReception.Observe(audio.SSRC, header.SequenceNumber, audio.Timestamp, uint64(time.Now().UnixMilli()), SampleRate)
+		audioReception.CountPayload(audio.SSRC, audio.PayloadBytes)
+		audioPacketsIn.Add(1)
+		e.c.diag.Emit("rtp", map[string]any{
+			"event": "in", "ssrc": audio.SSRC, "seq": header.SequenceNumber,
+			"ts": audio.Timestamp, "pt": header.PayloadType, "marker": header.Marker,
+			"participant_id": audio.ParticipantID, "pid": audio.PID, "has_pid": audio.HasPID,
+			"carried": carried,
+		})
+		e.c.diag.Emit("srtp", map[string]any{
+			"event": "frame_authenticated", "ssrc": audio.SSRC, "seq": header.SequenceNumber,
+			"participant_id": audio.ParticipantID, "pid": audio.PID, "has_pid": audio.HasPID,
+		})
+		e.c.diag.Emit("media_in", map[string]any{
+			"seq": header.SequenceNumber, "samples": len(audio.PCM),
+			"pcm_rms": rmsFloat32(audio.PCM), "participant_id": audio.ParticipantID,
+		})
+		mixedMode := groupMixing.Load()
+		playoutLocked := false
+		if !mixedMode {
+			audioPlayoutMu.Lock()
+			playoutLocked = true
+			mixedMode = groupMixing.Load()
+		}
+		if mixedMode {
+			audioMixer.Add(audio.ParticipantID, audio.PCM)
+		} else {
+			_, sink := callPlayerSink(call)
+			playoutStarted, playoutErr := audioPlayout.Push(audio.Timestamp, audio.PCM, sink)
+			if playoutErr != nil {
+				log.Warn().Err(playoutErr).Msg("failed to write timestamp-aligned WhatsApp audio")
+			}
+			if playoutStarted {
+				log.Info().Int("prefill_ms", audioPlayoutPrefillSamples*1000/SampleRate).Msg("started timestamp-aligned inbound audio playout")
+			}
+		}
+		if playoutLocked {
+			audioPlayoutMu.Unlock()
+		}
+		if rtpIn++; rtpIn == 1 {
+			log.Info().Msg("first RTP decoded from relay, inbound audio flowing")
+			e.c.diag.Emit("meta", map[string]any{"event": "first_rtp_in", "call_id": callID})
+			e.onFirstInboundRTP(callID, call)
+		}
+		if rtpIn == 40 || rtpIn%500 == 0 {
+			logDecodeSummary()
+			if vidIn > 0 {
+				logVideoFECSummary()
+			}
+		}
+	}
+	// handCarriedAudioOn hands the audio a 1:1 peer carried on its video and video FEC packets to
+	// the audio path, where its standalone audio enters once decrypted: what packets rebuilt from
+	// repair packets carried (recovered), then what the arriving packet carried (carrier, nil if
+	// none), in the order sequenceCarriedAudio gives. Rebuilt audio already behind what was played
+	// is dropped (audioTimestampWatermark.behind).
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/engine.rs#L3585-L3626
+	handCarriedAudioOn := func(receiver *participantAudioReceiver, recovered [][]byte, carrier []byte) {
+		for _, carried := range sequenceCarriedAudio(recovered, carrier) {
+			if carried.recovered && audioWatermark.behind(carried.packet) {
+				continue
+			}
+			audio, header, ok := audioReceivers.DecodeCarriedAudio(receiver, carried.packet)
+			if !ok {
+				if inner, readable := rtp.ParseRtpHeader(carried.packet); readable &&
+					classifyMediaPayload(inner) != mediaPayloadAudio && !unknownCarriedPayloadTypes[inner.PayloadType] {
+					unknownCarriedPayloadTypes[inner.PayloadType] = true
+					log.Warn().Uint8("payload_type", inner.PayloadType).Uint32("ssrc", inner.Ssrc).
+						Msg("dropping audio carried on peer video of an unknown payload type")
+				}
+				e.c.diag.Emit("rtp", map[string]any{
+					"event": "carried_audio_dropped", "ssrc": header.Ssrc, "seq": header.SequenceNumber,
+					"pt": header.PayloadType, "replayed": audio.Replayed, "recovered": carried.recovered,
+				})
+				continue
+			}
+			if carriedAudioIn++; carriedAudioIn == 1 {
+				log.Info().Uint32("ssrc", audio.SSRC).Bool("recovered", carried.recovered).
+					Msg("first audio packet carried on peer video decoded")
+			}
+			handAudioOn(audio, header, true)
+		}
+	}
 	// handVideoOn feeds what a receiver's hold released into its reassembly, hands each completed
 	// access unit to the call with its own RTP timestamp, and asks the peer for a keyframe only
 	// when a picture was lost (videoKeyframeDue). holdStats is what the hold did on the way.
-	handVideoOn := func(receiver *participantAudioReceiver, state *videoReceiveState, released []rtp.ReleasedPacket, holdStats rtp.InboundFECStats) {
+	// carrier is the audio packet the arriving packet carried, nil if none; in a 1:1 call it goes
+	// to the audio path after the audio of any packets reassembly found rebuilt, while
+	// whatsapp-rust splits a group call's off its video and drops it.
+	handVideoOn := func(receiver *participantAudioReceiver, state *videoReceiveState, released []rtp.ReleasedPacket, holdStats rtp.InboundFECStats, carrier []byte) {
 		videoFECTotals.Add(holdStats)
 		ssrc := receiver.videoSSRC
 		if holdStats.GapsSkipped > 0 {
@@ -1023,6 +1194,10 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				log.Warn().Err(feedbackErr).Uint32("ssrc", ssrc).Msg("failed to request video keyframe after RTP loss")
 			}
 		}
+		recovered := state.takeRecoveredAudio()
+		if !groupMode.Load() {
+			handCarriedAudioOn(receiver, recovered, carrier)
+		}
 	}
 	// Video held behind a gap must come out when its hold runs out though nothing else arrives:
 	// the peer may have paused. Holds run on milliseconds since holdEpoch, a monotonic clock, and
@@ -1036,7 +1211,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		for receiver, state := range videoReceiveStates {
 			if deadline, held := state.hold.Deadline(); held && now >= deadline {
 				released := state.hold.Poll(now)
-				handVideoOn(receiver, state, released, state.hold.TakeStats())
+				handVideoOn(receiver, state, released, state.hold.TakeStats(), nil)
 			}
 		}
 	}
@@ -1144,11 +1319,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			keyframe := rtp.RtcpRequestsKeyframe(plain, videoSelfSsrc)
 			if keyframe {
-				vsender.requestKeyframe()
-				if call != nil {
-					call.requestVideoKeyframe()
-				}
-				log.Debug().Uint32("video_ssrc", videoSelfSsrc).Msg("peer requested a video keyframe")
+				passedOn := passOnPeerKeyframeRequest(vsender, call)
+				log.Debug().Uint32("video_ssrc", videoSelfSsrc).Bool("passed_on", passedOn).Msg("peer requested a video keyframe")
 			}
 			if reportSsrc, ntpSeconds, ntpFraction, ok := rtp.ParseSenderReportTiming(plain); ok {
 				nowMs := uint64(time.Now().UnixMilli())
@@ -1289,12 +1461,20 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				})
 			}
 			videoWirePacket++
+			// In a video call a WhatsApp client carries its next queued audio packet on each video
+			// packet. It is split off here, now the packet has authenticated, and goes to the audio
+			// path as soon as the video is handed on, even when the hold keeps the video back.
+			// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/engine.rs#L3413-L3501
+			_, carrier, _ := rtp.SplitWhatsappAudioPiggyback(pkt, media.Payload)
 			// A 1:1 call's packets go through the hold first: one behind a sequence gap waits for
 			// the gap to be filled by a late packet or one rebuilt from the peer's repair packets.
+			// The hold keeps the payload whole, audio included, as the repair packets protect it;
+			// reassembly cuts it at the piggyback offset.
+			// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/session.rs#L1531-L1542
 			plain := make([]byte, 0, headerLen+len(media.Payload))
 			plain = append(append(plain, pkt[:headerLen]...), media.Payload...)
 			released := videoState.release(holdNow(), !groupMode.Load(), vh.SequenceNumber, plain)
-			handVideoOn(media.receiver, videoState, released, videoState.hold.TakeStats())
+			handVideoOn(media.receiver, videoState, released, videoState.hold.TakeStats(), carrier)
 			if vidIn++; vidIn == 1 {
 				log.Info().Uint32("ssrc", vh.Ssrc).Msg("first video RTP demuxed from relay (NOT VALIDATED)")
 				e.c.diag.Emit("meta", map[string]any{"event": "first_video_rtp_in", "call_id": callID, "ssrc": vh.Ssrc})
@@ -1320,18 +1500,26 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			if videoFECIn++; videoFECIn == 1 {
 				log.Info().Uint32("ssrc", media.Header.Ssrc).Msg("first video FEC repair packet received")
 			}
+			// A repair packet carries the peer's audio as its video does; the repair payload is what
+			// comes before it.
+			// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/engine.rs#L3531-L3549
+			repair, carrier, _ := rtp.SplitWhatsappAudioPiggyback(pkt, media.Payload)
 			videoState := videoReceiveStates[media.receiver]
 			if videoState == nil {
-				// No video from this participant yet: nothing it could rebuild is wanted.
+				// No video from this participant yet: nothing it could rebuild is wanted, but in a
+				// 1:1 call the audio it carries is.
+				if !groupMode.Load() {
+					handCarriedAudioOn(media.receiver, nil, carrier)
+				}
 				continue
 			}
-			released := videoState.hold.Repair(holdNow(), media.receiver.videoSSRC, media.Payload)
+			released := videoState.hold.Repair(holdNow(), media.receiver.videoSSRC, repair)
 			holdStats := videoState.hold.TakeStats()
 			e.c.diag.Emit("video", map[string]any{
 				"event": "fec_repair", "ssrc": media.Header.Ssrc, "seq": media.Header.SequenceNumber,
 				"recovered": holdStats.PacketsRecovered, "released": len(released),
 			})
-			handVideoOn(media.receiver, videoState, released, holdStats)
+			handVideoOn(media.receiver, videoState, released, holdStats, carrier)
 			continue
 		}
 		if kind != mediaPayloadAudio {
@@ -1349,61 +1537,19 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		}
 		audio, ok := audioReceivers.DecodeAudio(pkt)
 		if !ok {
+			if audio.Replayed {
+				// Heard already, standalone or carried on the peer's video: not an authentication
+				// failure.
+				e.c.diag.Emit("srtp", map[string]any{"event": "replayed", "ssrc": vh.Ssrc, "seq": vh.SequenceNumber})
+				continue
+			}
 			if unprotectFail++; unprotectFail == 1 {
 				log.Warn().Uint32("ssrc", vh.Ssrc).Int("bytes", n).Msg("audio RTP did not match an authenticated active participant")
 			}
 			e.c.diag.Emit("srtp", map[string]any{"event": "unprotect_failed", "ssrc": vh.Ssrc, "bytes": n})
 			continue
 		}
-		audioReception.Observe(audio.SSRC, vh.SequenceNumber, audio.Timestamp, uint64(time.Now().UnixMilli()), SampleRate)
-		audioReception.CountPayload(audio.SSRC, audio.PayloadBytes)
-		audioPacketsIn.Add(1)
-		e.c.diag.Emit("rtp", map[string]any{
-			"event": "in", "ssrc": audio.SSRC, "seq": vh.SequenceNumber,
-			"ts": audio.Timestamp, "pt": vh.PayloadType, "marker": vh.Marker,
-			"participant_id": audio.ParticipantID, "pid": audio.PID, "has_pid": audio.HasPID,
-		})
-		e.c.diag.Emit("srtp", map[string]any{
-			"event": "frame_authenticated", "ssrc": audio.SSRC, "seq": vh.SequenceNumber,
-			"participant_id": audio.ParticipantID, "pid": audio.PID, "has_pid": audio.HasPID,
-		})
-		e.c.diag.Emit("media_in", map[string]any{
-			"seq": vh.SequenceNumber, "samples": len(audio.PCM),
-			"pcm_rms": rmsFloat32(audio.PCM), "participant_id": audio.ParticipantID,
-		})
-		mixedMode := groupMixing.Load()
-		playoutLocked := false
-		if !mixedMode {
-			audioPlayoutMu.Lock()
-			playoutLocked = true
-			mixedMode = groupMixing.Load()
-		}
-		if mixedMode {
-			audioMixer.Add(audio.ParticipantID, audio.PCM)
-		} else {
-			_, sink := callPlayerSink(call)
-			playoutStarted, playoutErr := audioPlayout.Push(audio.Timestamp, audio.PCM, sink)
-			if playoutErr != nil {
-				log.Warn().Err(playoutErr).Msg("failed to write timestamp-aligned WhatsApp audio")
-			}
-			if playoutStarted {
-				log.Info().Int("prefill_ms", audioPlayoutPrefillSamples*1000/SampleRate).Msg("started timestamp-aligned inbound audio playout")
-			}
-		}
-		if playoutLocked {
-			audioPlayoutMu.Unlock()
-		}
-		if rtpIn++; rtpIn == 1 {
-			log.Info().Msg("first RTP decoded from relay, inbound audio flowing")
-			e.c.diag.Emit("meta", map[string]any{"event": "first_rtp_in", "call_id": callID})
-			e.onFirstInboundRTP(callID, call)
-		}
-		if rtpIn == 40 || rtpIn%500 == 0 {
-			logDecodeSummary()
-			if vidIn > 0 {
-				logVideoFECSummary()
-			}
-		}
+		handAudioOn(audio, vh, false)
 	}
 }
 
@@ -1826,10 +1972,30 @@ func (vs *videoSender) appendRepairsLocked(packets [][]byte, header *rtp.RtpHead
 	return packets
 }
 
-func (vs *videoSender) requestKeyframe() {
+// sendable reports whether our video can go out now: on, and not gated behind an upgrade the
+// peer has not accepted.
+func (vs *videoSender) sendable() bool {
 	vs.mu.Lock()
-	vs.keyframeRequired = true
-	vs.mu.Unlock()
+	defer vs.mu.Unlock()
+	return vs.active && !vs.sendGated
+}
+
+// passOnPeerKeyframeRequest passes a peer's PLI/FIR on to the application's encoder without
+// gating our stream on it, and reports whether it did. A peer asks for a keyframe when its own
+// decoder lost sync, and iPhones also ask several times a minute on a clean path. Our stream is
+// intact either way, so the deltas that follow still decode for this receiver once an IDR
+// arrives; dropping them until our next IDR froze our video for up to a GOP on each request, the
+// whole stream when the source cannot make an IDR on demand. keyframeRequired stays for breaks on
+// our own side. Silent while our video cannot go out: an IDR made then would be dropped.
+func passOnPeerKeyframeRequest(vs *videoSender, call *Call) bool {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/engine.rs#L2211-L2232
+	if vs == nil || !vs.sendable() {
+		return false
+	}
+	if call != nil {
+		call.requestVideoKeyframe()
+	}
+	return true
 }
 
 // send fragments one Annex-B access unit into PT-97 RTP packets (marker on the last) and

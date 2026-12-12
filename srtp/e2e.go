@@ -319,3 +319,45 @@ func (t *RecvRocTracker) GuessRoc(seq uint16, log ...zerolog.Logger) uint32 {
 	t.CommitRoc(v, seq, log...)
 	return v
 }
+
+// replayWindowBits is how far behind the newest accepted index a packet may still arrive and be
+// told apart from one already accepted.
+const replayWindowBits = 64
+
+// ReplayWindow turns away an inbound RTP packet index (rollover counter << 16 | sequence number)
+// already accepted, or too far behind the newest to tell. It is checked only for a packet that
+// authenticated, before its rollover counter is committed. The zero value accepts any first index.
+type ReplayWindow struct {
+	highest uint64
+	seen    uint64
+	started bool
+}
+
+// Accept reports whether index is new, and records it if so.
+func (w *ReplayWindow) Accept(index uint64) bool {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/session.rs#L225-L258
+	if !w.started {
+		w.highest, w.seen, w.started = index, 1, true
+		return true
+	}
+	if index > w.highest {
+		forward := index - w.highest
+		if forward >= replayWindowBits {
+			w.seen = 1
+		} else {
+			w.seen = w.seen<<forward | 1
+		}
+		w.highest = index
+		return true
+	}
+	behind := w.highest - index
+	if behind >= replayWindowBits {
+		return false
+	}
+	bit := uint64(1) << behind
+	if w.seen&bit != 0 {
+		return false
+	}
+	w.seen |= bit
+	return true
+}

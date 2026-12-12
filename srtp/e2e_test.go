@@ -297,3 +297,27 @@ func TestUnauthenticatedStaircaseCannotAdvanceROCWithoutCommit(t *testing.T) {
 		t.Fatalf("committed staircase ROC = %d, want 1", rx.roc)
 	}
 }
+
+func TestReplayWindowTurnsAwayRepeatsAndTheTooOld(t *testing.T) {
+	var w ReplayWindow
+	// A repeat is a replay; a reordered packet not seen yet is not; past the next rollover, one
+	// 64 behind the newest is too old to tell.
+	for _, c := range []struct {
+		index uint64
+		want  bool
+	}{
+		{10, true},
+		{10, false},
+		{12, true},
+		{11, true},
+		{11, false},
+		{1<<16 | 3, true},
+		{1<<16 + 3 - 64, false},
+		{1<<16 + 3 - 63, true},
+		{12, false},
+	} {
+		if got := w.Accept(c.index); got != c.want {
+			t.Fatalf("Accept(%#x) = %v, want %v", c.index, got, c.want)
+		}
+	}
+}

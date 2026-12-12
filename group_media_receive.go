@@ -53,6 +53,10 @@ type decodedParticipantAudio struct {
 	Timestamp     uint32
 	PayloadBytes  int // authenticated payload of the packet, for the reception report
 	PCM           []float32
+	// Replayed is set, with nothing decoded, for an authenticated audio packet the audio stream's
+	// replay state turned away: heard already, standalone or carried inside another of the
+	// participant's packets. Not an authentication failure.
+	Replayed bool
 }
 
 type unprotectedParticipantMedia struct {
@@ -938,29 +942,79 @@ func (r *participantReceiveRegistry) DecodeAudio(packet []byte) (decodedParticip
 
 	receiver.mu.Lock()
 	defer receiver.mu.Unlock()
-	authenticatedHeader, payload, ok := receiver.pipe.UnprotectAudio(packet)
+	authenticatedHeader, payload, ok, replayed := receiver.pipe.unprotectAudioOnce(packet)
 	if !ok {
+		if replayed {
+			r.log.Debug().
+				Uint32("ssrc", header.Ssrc).
+				Uint16("seq", header.SequenceNumber).
+				Str("participant_id", receiver.participantID).
+				Msg("participant audio already heard")
+			return decodedParticipantAudio{Replayed: true}, false
+		}
 		r.log.Debug().
 			Uint32("ssrc", header.Ssrc).
 			Str("participant_id", receiver.participantID).
 			Msg("participant audio failed authentication")
 		return decodedParticipantAudio{}, false
 	}
+	return receiver.decodeLocked(authenticatedHeader, payload), true
+}
+
+// DecodeCarriedAudio decodes one audio RTP packet a participant carried piggybacked inside
+// another of its packets (rtp.SplitWhatsappAudioPiggyback), which authenticated as carrier's: a
+// plain packet, its own header and payload with no tag. It enters where a standalone audio packet
+// does once decrypted, past the audio stream's own rollover counter and replay window, so audio
+// already heard, standalone or in another carrier, is not decoded again (Replayed). ok is false
+// for a packet that is not audio, carries nothing, or is not on the carrier's own audio stream.
+// The header is returned whenever it could be read.
+func (r *participantReceiveRegistry) DecodeCarriedAudio(carrier *participantAudioReceiver, packet []byte) (decodedParticipantAudio, rtp.RtpHeader, bool) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/engine.rs#L3656-L3696
+	header, ok := rtp.ParseRtpHeader(packet)
+	if !ok {
+		return decodedParticipantAudio{}, rtp.RtpHeader{}, false
+	}
+	if classifyMediaPayload(header) != mediaPayloadAudio {
+		return decodedParticipantAudio{}, header, false
+	}
+	// An RTP packet with nothing after its header carries no audio to lose.
+	payload, ok := rtp.PlainRtpPayload(packet)
+	if !ok {
+		return decodedParticipantAudio{}, header, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	receiver := r.bySSRC[header.Ssrc]
+	if receiver == nil || receiver != carrier {
+		r.log.Debug().Uint32("ssrc", header.Ssrc).Msg("dropping carried audio that is not its carrier's audio stream")
+		return decodedParticipantAudio{}, header, false
+	}
+	receiver.mu.Lock()
+	defer receiver.mu.Unlock()
+	if !receiver.pipe.acceptCarriedAudio(header.SequenceNumber) {
+		return decodedParticipantAudio{Replayed: true}, header, false
+	}
+	return receiver.decodeLocked(header, payload), header, true
+}
+
+// decodeLocked runs one of the participant's audio packets, authenticated and decrypted,
+// standalone or carried, through its decoder. r.mu is held.
+func (r *participantAudioReceiver) decodeLocked(header rtp.RtpHeader, payload []byte) decodedParticipantAudio {
 	// The packet's payload type says whether it is RED-wrapped; a wrapper decoded as a bare
 	// frame comes out as noise.
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/fd85f44e3f62ca9ddea4ad5ad98a884642e6d7f0/wacore/src/voip/engine.rs#L3934-L3937
-	if decoder, ok := receiver.decoder.(redundantAudioDecoder); ok {
+	if decoder, ok := r.decoder.(redundantAudioDecoder); ok {
 		redundancy := 0
-		if authenticatedHeader.PayloadType == rtp.RtpPayloadTypeMlowRed {
+		if header.PayloadType == rtp.RtpPayloadTypeMlowRed {
 			redundancy = 1
 		}
 		decoder.SetRedundancy(redundancy)
 	}
-	pcm := receiver.decoder.Decode(payload)
+	pcm := r.decoder.Decode(payload)
 	return decodedParticipantAudio{
-		ParticipantID: receiver.participantID,
-		UserJID:       receiver.userJID, DeviceJID: receiver.deviceJID,
-		PID: receiver.pid, HasPID: receiver.hasPID, SSRC: authenticatedHeader.Ssrc,
-		Timestamp: authenticatedHeader.Timestamp, PayloadBytes: len(payload), PCM: pcm,
-	}, true
+		ParticipantID: r.participantID,
+		UserJID:       r.userJID, DeviceJID: r.deviceJID,
+		PID: r.pid, HasPID: r.hasPID, SSRC: header.Ssrc,
+		Timestamp: header.Timestamp, PayloadBytes: len(payload), PCM: pcm,
+	}
 }

@@ -465,3 +465,141 @@ func TestParseWhatsappMediaTimeOffsetReadsElementSixAlone(t *testing.T) {
 		t.Error("an offset read from a packet without an extension")
 	}
 }
+
+// videoHeaderWithPiggyback is a video header as WhatsApp's sender writes it when the packet carries
+// an audio packet: the four elements the Android capture has, with the audio piggyback element
+// (id 7, two bytes) among them.
+// Ported from whatsapp-rust: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L1189-L1215
+func videoHeaderWithPiggyback(offset uint16, padded bool) []byte {
+	first := byte(0x90)
+	if padded {
+		first = 0xb0
+	}
+	header := []byte{first, 0xe1, 0, 7, 0, 0x02, 0x2e, 0xa2, 0x9b, 0x19, 0x59, 0xf0, 0xde, 0xbe, 0, 4}
+	return append(header, 0x30, 0x01, 0x51, 0, 0, 0x61, 0, 0x24, 0x71, byte(offset>>8), byte(offset), 0x91, 0x0a, 0x6a, 0, 0)
+}
+
+// Ported from whatsapp-rust: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L1217-L1233
+func TestParseWhatsappAudioPiggybackOffsetReadsTheElementAmongTheVideoElements(t *testing.T) {
+	if got, ok := ParseWhatsappAudioPiggybackOffset(videoHeaderWithPiggyback(321, false)); got != 321 || !ok {
+		t.Fatalf("offset = (%d, %v), want (321, true)", got, ok)
+	}
+	// A captured video header with no audio in it says so.
+	if got, ok := ParseWhatsappAudioPiggybackOffset(mustHex(t, loadKat(t).Rtp.AndroidVideoHeader28)); ok {
+		t.Fatalf("offset %d read from a captured video header with no audio piggyback", got)
+	}
+}
+
+// Ported from whatsapp-rust: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L1235-L1260
+func TestParseWhatsappAudioPiggybackOffsetBelievesOnlyAWellFormedElement(t *testing.T) {
+	// RFC 8285's own profile is read the same way.
+	rfc := videoHeaderWithPiggyback(40, false)
+	binary.BigEndian.PutUint16(rfc[12:14], RFC8285OneByteExtensionProfile)
+	if got, ok := ParseWhatsappAudioPiggybackOffset(rfc); got != 40 || !ok {
+		t.Errorf("RFC 8285 profile: (%d, %v), want (40, true)", got, ok)
+	}
+
+	for _, c := range []struct {
+		name   string
+		mutate func([]byte) []byte
+	}{
+		// Any other profile is someone else's extension.
+		{"another profile", func(h []byte) []byte {
+			binary.BigEndian.PutUint16(h[12:14], 0x1000)
+			return h
+		}},
+		// Id 7 with a length other than two bytes is not the piggyback element.
+		{"id 7 of the wrong length", func(h []byte) []byte {
+			h[24] = 0x72
+			return h
+		}},
+		// The reserved id 15 ends the element list before the piggyback element is reached.
+		{"reserved id 15 first", func(h []byte) []byte {
+			h[21] = 0xf0
+			return h
+		}},
+		// The element's value runs past the extension block.
+		{"truncated element", func(h []byte) []byte {
+			h = append(h[:14:14], 0, 1)
+			return append(h, 0, 0, 0x71, 0)
+		}},
+		// The header is cut short inside the extension block.
+		{"header cut short", func(h []byte) []byte { return h[:24] }},
+	} {
+		header := c.mutate(videoHeaderWithPiggyback(40, false))
+		if got, ok := ParseWhatsappAudioPiggybackOffset(header); ok {
+			t.Errorf("%s: offset %d believed", c.name, got)
+		}
+	}
+
+	// No extension at all.
+	if got, ok := ParseWhatsappAudioPiggybackOffset([]byte{0x80, 0xe1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1}); ok {
+		t.Errorf("offset %d read from a packet with no extension", got)
+	}
+}
+
+// Ported from whatsapp-rust: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L1262-L1286
+func TestSplitWhatsappAudioPiggybackSplitsTheAudioOffTheMediaItRodeWith(t *testing.T) {
+	media := []byte{0x41, 1, 2, 3, 4}
+	audio := []byte{0x80, 0xfa, 0, 9, 0, 0, 0x21, 0xc0, 0x12, 0x34, 0x56, 0x78, 0x50, 7, 7}
+	payload := append(bytes.Clone(media), audio...)
+	gotMedia, gotAudio, ok := SplitWhatsappAudioPiggyback(videoHeaderWithPiggyback(5, false), payload)
+	if !ok || !bytes.Equal(gotAudio, audio) {
+		t.Fatalf("audio = (%x, %v), want (%x, true)", gotAudio, ok, audio)
+	}
+	if !bytes.Equal(gotMedia, media) {
+		t.Fatalf("media = %x, want only the media %x", gotMedia, media)
+	}
+	if cap(gotMedia) != len(gotMedia) {
+		t.Fatal("the media part can grow into the audio behind it")
+	}
+
+	// An offset that leaves nothing behind it, or none at all, splits nothing.
+	for _, offset := range []uint16{0, 20, 21} {
+		payload := append(bytes.Clone(media), audio...)
+		gotMedia, gotAudio, ok := SplitWhatsappAudioPiggyback(videoHeaderWithPiggyback(offset, false), payload)
+		if ok || gotAudio != nil || !bytes.Equal(gotMedia, payload) {
+			t.Errorf("offset %d: (%x, %x, %v), want the payload whole and no audio", offset, gotMedia, gotAudio, ok)
+		}
+	}
+}
+
+// Ported from whatsapp-rust: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L1303-L1318
+func TestSplitWhatsappAudioPiggybackStripsPaddingFromTheMediaPart(t *testing.T) {
+	// P set: the sender's stack strips the count in the last byte of the media part, which precedes
+	// the audio rather than ending the packet.
+	audio := []byte{0x80, 0xfa, 0, 9, 0, 0, 0x21, 0xc0, 0x12, 0x34, 0x56, 0x78, 0x50}
+	payload := append([]byte{0x41, 1, 2, 3, 0, 0, 3}, audio...)
+	media, gotAudio, ok := SplitWhatsappAudioPiggyback(videoHeaderWithPiggyback(7, true), payload)
+	if !ok || !bytes.Equal(gotAudio, audio) {
+		t.Fatalf("audio = (%x, %v), want (%x, true)", gotAudio, ok, audio)
+	}
+	if want := []byte{0x41, 1, 2, 3}; !bytes.Equal(media, want) {
+		t.Fatalf("media = %x, want %x", media, want)
+	}
+}
+
+// Ported from whatsapp-rust: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L1320-L1350
+func TestPlainRtpPayloadSkipsTheHeaderExtensionAndPadding(t *testing.T) {
+	// The 16-byte speech header: fixed header plus an empty 0xdebe block.
+	packet := []byte{0x90, RtpPayloadTypeOpus, 0, 9, 0, 0, 0x03, 0xc0, 0x12, 0x34, 0x56, 0x78, 0xde, 0xbe, 0, 0}
+	if len(packet) != WhatsappRtpHeaderSize {
+		t.Fatalf("speech header is %d bytes", len(packet))
+	}
+	packet = append(packet, 0x50, 1, 2)
+	if got, ok := PlainRtpPayload(packet); !ok || !bytes.Equal(got, []byte{0x50, 1, 2}) {
+		t.Fatalf("payload = (%x, %v), want (500102, true)", got, ok)
+	}
+
+	packet[0] |= 0x20
+	packet = append(packet, 0, 2)
+	if got, ok := PlainRtpPayload(packet); !ok || !bytes.Equal(got, []byte{0x50, 1, 2}) {
+		t.Fatalf("padded payload = (%x, %v), want (500102, true)", got, ok)
+	}
+
+	headerOnly := bytes.Clone(packet[:WhatsappRtpHeaderSize])
+	headerOnly[0] &^= 0x20
+	if got, ok := PlainRtpPayload(headerOnly); ok {
+		t.Fatalf("payload %x read from a header with nothing behind it", got)
+	}
+}

@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/polymorfa/hypermeow/types"
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/purpshell/meowcaller/srtp"
-	"github.com/polymorfa/hypermeow/types"
 )
 
 type recordingParticipantDecoder struct {
@@ -84,7 +84,9 @@ func mediaTestGroupUpdate(self, peer, added, pending types.JID, transactionID ui
 	return groupCallUpdate{CallID: "CID", TransactionID: transactionID, Participants: participants}
 }
 
-func protectParticipantAudio(t *testing.T, callKey []byte, self, sender types.JID, payload []byte) ([]byte, uint32) {
+// participantAudioSender is sender's audio send pipeline toward self, on sender's audio SSRC. Its
+// packets are numbered from 1, so a receiver hears each sequence number of a stream once.
+func participantAudioSender(t *testing.T, callKey []byte, self, sender types.JID) (*MediaPipeline, uint32) {
 	t.Helper()
 	participantID := rtp.FormatE2ESrtpParticipantID(sender.String())
 	ssrc, err := rtp.DeriveWasmParticipantSsrc("CID", participantID, 0)
@@ -95,6 +97,12 @@ func protectParticipantAudio(t *testing.T, callKey []byte, self, sender types.JI
 	if err != nil {
 		t.Fatalf("sender pipeline: %v", err)
 	}
+	return tx, ssrc
+}
+
+func protectParticipantAudio(t *testing.T, callKey []byte, self, sender types.JID, payload []byte) ([]byte, uint32) {
+	t.Helper()
+	tx, ssrc := participantAudioSender(t, callKey, self, sender)
 	packet, err := tx.ProtectAudio(payload)
 	if err != nil {
 		t.Fatalf("protect sender audio: %v", err)

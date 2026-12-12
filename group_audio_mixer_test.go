@@ -159,13 +159,23 @@ func TestParticipantReceiveRegistryFeedsAddedParticipantMixer(t *testing.T) {
 	}
 	mixer := newParticipantAudioMixer()
 	mixer.Retain(registry.ActiveParticipantIDs())
+	// One sender per participant across the frames: a receiver turns away a packet it has heard
+	// already, and a fresh sender would number its packet 1 again.
+	peerTx, _ := participantAudioSender(t, callKey, self, peer)
+	addedTx, _ := participantAudioSender(t, callKey, self, added)
 	for range 2 {
-		peerPacket, _ := protectParticipantAudio(t, callKey, self, peer, []byte{0x11})
+		peerPacket, err := peerTx.ProtectAudio([]byte{0x11})
+		if err != nil {
+			t.Fatalf("protect peer audio: %v", err)
+		}
 		peerAudio, ok := registry.DecodeAudio(peerPacket)
 		if !ok || !mixer.Add(peerAudio.ParticipantID, peerAudio.PCM) {
 			t.Fatal("original-peer media did not reach mixer")
 		}
-		addedPacket, _ := protectParticipantAudio(t, callKey, self, added, []byte{0x22})
+		addedPacket, err := addedTx.ProtectAudio([]byte{0x22})
+		if err != nil {
+			t.Fatalf("protect added-participant audio: %v", err)
+		}
 		addedAudio, ok := registry.DecodeAudio(addedPacket)
 		if !ok || !mixer.Add(addedAudio.ParticipantID, addedAudio.PCM) {
 			t.Fatal("added-participant media did not reach mixer")
