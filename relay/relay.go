@@ -1,8 +1,11 @@
 package relay
 
 import (
+	"errors"
 	"fmt"
 	"net"
+	"os"
+	"time"
 
 	"github.com/pion/datachannel"
 	"github.com/pion/dtls/v3"
@@ -116,11 +119,20 @@ func (c *RelayMediaChannel) Recv(buf []byte) (int, error) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/src/voip/transport.rs#L126-L132
 	n, err := c.dc.Read(buf)
 	if err != nil {
-		c.log.Debug().Err(err).Msg("relay recv failed")
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			c.log.Debug().Err(err).Msg("relay recv failed")
+		}
 		return n, &CallTransportError{Op: "recv", Err: err}
 	}
 	c.log.Trace().Int("packet_bytes", n).Msg("received relay packet")
 	return n, nil
+}
+
+// SetReadDeadline makes a Recv still blocked at t return an error wrapping
+// os.ErrDeadlineExceeded; the zero time clears it. Once the deadline has passed, every Recv
+// fails at once until SetReadDeadline is called again, with a new deadline or the zero time.
+func (c *RelayMediaChannel) SetReadDeadline(t time.Time) error {
+	return c.dc.SetReadDeadline(t)
 }
 
 // ConnectRelayMedia connects the full media stack (UDP→DTLS→SCTP→DataChannel) to one

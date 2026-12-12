@@ -435,3 +435,33 @@ func TestRtcpClassification(t *testing.T) {
 		t.Error("marker-set H.264 RTP must not classify as RTCP")
 	}
 }
+
+// Ported from whatsapp-rust: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L1045-L1090
+func TestParseWhatsappMediaTimeOffsetReadsElementSixAlone(t *testing.T) {
+	header := func(extension []byte) []byte {
+		packet := []byte{0x90, RtpPayloadTypeH264, 0, 1, 0, 0, 0x2a, 0xf8, 0, 0, 0, 1}
+		packet = binary.BigEndian.AppendUint16(packet, WhatsappRtpExtensionProfile)
+		packet = binary.BigEndian.AppendUint16(packet, uint16(len(extension)/4))
+		return append(packet, extension...)
+	}
+	for _, c := range []struct {
+		name      string
+		extension []byte
+		want      int16
+		ok        bool
+	}{
+		{"only the offset, after padding, negative", []byte{0x00, 0x61, 0xff, 0x9c}, -100, true},
+		{"behind the frame info, with none of the other elements", []byte{0x30, 0x08, 0x61, 0x00, 0x4f, 0, 0, 0}, 79, true},
+		{"no offset", []byte{0x30, 0x08, 0, 0}, 0, false},
+		{"truncated: the value runs past the block", []byte{0x00, 0x00, 0x61, 0x00}, 0, false},
+	} {
+		if got, ok := ParseWhatsappMediaTimeOffset(header(c.extension)); got != c.want || ok != c.ok {
+			t.Errorf("%s: (%d, %v), want (%d, %v)", c.name, got, ok, c.want, c.ok)
+		}
+	}
+	plain := header(nil)
+	plain[0] = 0x80
+	if _, ok := ParseWhatsappMediaTimeOffset(plain[:12]); ok {
+		t.Error("an offset read from a packet without an extension")
+	}
+}

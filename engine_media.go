@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,9 +35,81 @@ const (
 	videoPLIInterval                = 300 * time.Millisecond
 )
 
+// videoReceiveState is one participant's inbound video: in a 1:1 call the hold that puts its
+// packets back in order and rebuilds lost ones from its repair packets, then the reassembly of
+// its access units.
 type videoReceiveState struct {
+	hold        rtp.InboundFEC
 	assembler   rtp.H264AccessUnitAssembler
 	orientation int
+	// participant is who the latest packet authenticated as (its Payload unset), for the access
+	// units a repair packet or a hold expiry completes.
+	participant unprotectedParticipantMedia
+}
+
+// receivedVideoFrame is one access unit reassembly completed, with its own RTP timestamp.
+type receivedVideoFrame struct {
+	accessUnit []byte
+	timestamp  uint32
+	ssrc       uint32
+}
+
+// release takes one authenticated video packet, plaintext: the header as it arrived, then the
+// decrypted payload, the form the peer's repair packets protect. With held set (a 1:1 call) it
+// goes through the hold, which may hand it on with the packets that waited for it or hold it
+// behind a gap; otherwise it goes straight on, as whatsapp-rust holds only a 1:1 call's video.
+func (s *videoReceiveState) release(nowMs uint64, held bool, sequence uint16, plain []byte) []rtp.ReleasedPacket {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/session.rs#L1525-L1543
+	if !held {
+		s.hold.Reset()
+		return []rtp.ReleasedPacket{{Packet: plain}}
+	}
+	return s.hold.Arrive(nowMs, sequence, plain)
+}
+
+// reassemble pushes released packets into reassembly, in order. orientationChanged runs for a
+// packet whose frame information turns the picture, before the access unit it closes is handed
+// on; onFrame runs for each completed access unit. It reports whether reassembly lost a picture,
+// so a keyframe is due.
+func (s *videoReceiveState) reassemble(released []rtp.ReleasedPacket, orientationChanged func(rtp.VideoRtpExtension), onFrame func(receivedVideoFrame)) bool {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/session.rs#L1547-L1584
+	recoveryNeeded := false
+	for _, packet := range released {
+		header, ok := rtp.ParseRtpHeader(packet.Packet)
+		if !ok {
+			continue
+		}
+		headerLen, ok := rtp.RtpHeaderByteLength(packet.Packet)
+		if !ok {
+			continue
+		}
+		if ext := header.VideoExtension; ext != nil {
+			if orientation := ext.DisplayOrientation(); orientation != s.orientation {
+				s.orientation = orientation
+				if orientationChanged != nil {
+					orientationChanged(*ext)
+				}
+			}
+		}
+		offset, hasOffset := rtp.ParseWhatsappMediaTimeOffset(packet.Packet)
+		frame, timestamp, complete, recovery := s.assembler.PushWithTimeOffset(
+			header.SequenceNumber, header.Timestamp, offset, hasOffset, header.Marker, packet.Packet[headerLen:],
+		)
+		recoveryNeeded = recoveryNeeded || recovery
+		if complete && onFrame != nil {
+			onFrame(receivedVideoFrame{accessUnit: frame, timestamp: timestamp, ssrc: header.Ssrc})
+		}
+	}
+	return recoveryNeeded
+}
+
+// videoKeyframeDue reports whether a lost picture calls for a keyframe: the hold gave up on a gap,
+// or reassembly still found one. A packet that is merely late and fills its gap inside the hold
+// is not a loss. Asking on every lost packet had the peer sending keyframes, its largest
+// pictures, into the very loss that triggered them.
+func videoKeyframeDue(holdStats rtp.InboundFECStats, recoveryNeeded bool) bool {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/engine.rs#L3481-L3499
+	return recoveryNeeded || holdStats.GapsSkipped > 0
 }
 
 // maybeStartMedia launches the media loop for callID once both the callKey and the relay
@@ -855,16 +929,147 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	}()
 
 	buf := make([]byte, 1500)
-	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, videoReportsIn, groupForwardingInvalid uint64
+	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, videoReportsIn, groupForwardingInvalid, videoFECIn, videoFECUnprotectFail uint64
 	// Payload types dropped as unknown, warned once each: a peer sending its audio on a type
 	// we do not decode leaves the call silent and unanswered with nothing else in the logs.
 	unknownPayloadTypes := make(map[uint8]bool)
+	// What holding the peer's video behind gaps and rebuilding it from its repair packets did
+	// over the call, logged with the inbound audio decode summary.
+	var videoFECTotals rtp.InboundFECStats
+	logVideoFECSummary := func() {
+		t := videoFECTotals
+		log.Info().Str("call_id", callID).
+			Uint64("video_packets", vidIn).Uint64("repair_packets", videoFECIn).Uint64("frames_written", videoFrameIn).
+			Uint32("held", t.PacketsHeld).Uint32("filled_late", t.PacketsFilledLate).
+			Uint32("recovered", t.PacketsRecovered).Uint32("gaps_skipped", t.GapsSkipped).
+			Uint32("packets_skipped", t.PacketsSkipped).Uint32("late_dropped", t.PacketsLate).
+			Uint32("repairs_received", t.RepairsReceived).Uint32("parity_matched", t.ParityMatched).
+			Uint32("parity_mismatched", t.ParityMismatched).Uint32("repairs_insufficient", t.RepairsInsufficient).
+			Uint32("repairs_late", t.RepairsLate).Uint32("recovered_rejected", t.RecoveredRejected).
+			Msg("inbound video FEC summary")
+	}
+	// handVideoOn feeds what a receiver's hold released into its reassembly, hands each completed
+	// access unit to the call with its own RTP timestamp, and asks the peer for a keyframe only
+	// when a picture was lost (videoKeyframeDue). holdStats is what the hold did on the way.
+	handVideoOn := func(receiver *participantAudioReceiver, state *videoReceiveState, released []rtp.ReleasedPacket, holdStats rtp.InboundFECStats) {
+		videoFECTotals.Add(holdStats)
+		ssrc := receiver.videoSSRC
+		if holdStats.GapsSkipped > 0 {
+			e.c.diag.Emit("video", map[string]any{
+				"event": "gap_skipped", "ssrc": ssrc,
+				"gaps": holdStats.GapsSkipped, "packets": holdStats.PacketsSkipped,
+			})
+		}
+		meta := state.participant
+		recoveryNeeded := state.reassemble(released, func(ext rtp.VideoRtpExtension) {
+			orientation := ext.DisplayOrientation()
+			if sink, ok := callVideoSink(call).(VideoOrientationSink); ok {
+				sink.SetOrientation(orientation)
+			}
+			log.Debug().
+				Int("orientation", orientation).
+				Uint8("media_frame_info", ext.MediaFrameInfo).
+				Msg("updated peer video orientation from RTP")
+			e.c.diag.Emit("video", map[string]any{
+				"event": "orientation", "orientation": orientation,
+				"media_frame_info": ext.MediaFrameInfo,
+			})
+		}, func(frame receivedVideoFrame) {
+			if videoWireFrame < videoWireFrameLimit {
+				e.c.diag.Emit("video_wire", map[string]any{
+					"event": "access_unit", "direction": "in", "call_id": callID,
+					"frame": videoWireFrame, "ssrc": frame.ssrc, "rtp_ts": frame.timestamp,
+					"idr": rtp.AUHasIDR(frame.accessUnit), "bytes": len(frame.accessUnit),
+				})
+			}
+			videoWireFrame++
+			e.c.diag.Emit("video", map[string]any{"event": "frame", "ssrc": frame.ssrc, "bytes": len(frame.accessUnit), "rtp_ts": frame.timestamp})
+			deliveredParticipantFrame := false
+			if call != nil {
+				deliveredParticipantFrame = call.dispatchParticipantVideoFrame(ParticipantVideoFrame{
+					ParticipantID: meta.ParticipantID,
+					Sender:        meta.UserJID,
+					Device:        meta.DeviceJID,
+					PID:           meta.PID,
+					HasPID:        meta.HasPID,
+					SSRC:          frame.ssrc,
+					Orientation:   state.orientation,
+					AccessUnit:    frame.accessUnit,
+					Timestamp:     frame.timestamp,
+				})
+			}
+			if sink := callVideoSink(call); sink != nil {
+				if err := writeVideoSink(sink, frame.accessUnit, frame.timestamp); err != nil {
+					log.Warn().Err(err).Uint32("ssrc", frame.ssrc).Int("bytes", len(frame.accessUnit)).Msg("failed to write WhatsApp video frame to sink")
+				} else {
+					if videoFrameIn == 0 {
+						log.Info().Uint32("ssrc", frame.ssrc).Int("bytes", len(frame.accessUnit)).Msg("first WhatsApp video frame written to sink")
+					}
+					videoFrameIn++
+				}
+			} else if !deliveredParticipantFrame {
+				if videoSinkMissing == 0 {
+					log.Warn().Uint32("ssrc", frame.ssrc).Int("bytes", len(frame.accessUnit)).Msg("WhatsApp video frame arrived with no sink attached")
+				}
+				videoSinkMissing++
+			}
+		})
+		if videoKeyframeDue(holdStats, recoveryNeeded) && shouldSendVideoPLI(lastVideoPLI, ssrc, time.Now()) {
+			packet, feedbackErr := videoRtcp.pictureLossIndication(ssrc)
+			if feedbackErr == nil {
+				_, feedbackErr = ch.Send(packet)
+			}
+			if feedbackErr != nil {
+				log.Warn().Err(feedbackErr).Uint32("ssrc", ssrc).Msg("failed to request video keyframe after RTP loss")
+			}
+		}
+	}
+	// Video held behind a gap must come out when its hold runs out though nothing else arrives:
+	// the peer may have paused. Holds run on milliseconds since holdEpoch, a monotonic clock, and
+	// the relay read wakes at the earliest hold's deadline, as whatsapp-rust's driver arms its
+	// timer for the engine's next deadline.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/engine.rs#L3628-L3654
+	holdEpoch := time.Now()
+	holdNow := func() uint64 { return uint64(time.Since(holdEpoch) / time.Millisecond) }
+	expireVideoHolds := func() {
+		now := holdNow()
+		for receiver, state := range videoReceiveStates {
+			if deadline, held := state.hold.Deadline(); held && now >= deadline {
+				released := state.hold.Poll(now)
+				handVideoOn(receiver, state, released, state.hold.TakeStats())
+			}
+		}
+	}
+	var readDeadline time.Time
+	readDeadlineFired := false
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		var wake time.Time
+		for _, state := range videoReceiveStates {
+			if deadline, held := state.hold.Deadline(); held {
+				at := holdEpoch.Add(time.Duration(deadline) * time.Millisecond)
+				if wake.IsZero() || at.Before(wake) {
+					wake = at
+				}
+			}
+		}
+		// Re-armed only when the earliest deadline moved, or once it fired: a passed deadline
+		// fails every read until it is set again.
+		if readDeadlineFired || !wake.Equal(readDeadline) {
+			if err := ch.SetReadDeadline(wake); err != nil {
+				return fmt.Errorf("relay set read deadline: %w", err)
+			}
+			readDeadline, readDeadlineFired = wake, false
+		}
 		n, err := ch.Recv(buf)
 		if err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				readDeadlineFired = true
+				expireVideoHolds()
+				continue
+			}
 			return fmt.Errorf("relay recv: %w", err)
 		}
 		currentRosterGeneration, activeReceivers := audioReceivers.ActiveReceiverSnapshot()
@@ -873,6 +1078,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				if _, active := activeReceivers[receiver]; active {
 					continue
 				}
+				state.hold.Reset()
 				state.assembler = rtp.H264AccessUnitAssembler{}
 				delete(lastVideoPLI, receiver.videoSSRC)
 				delete(videoReceiveStates, receiver)
@@ -899,6 +1105,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				}
 			}
 		}
+		// The peer's other streams keep arriving through a gap in its video, so a hold mostly
+		// runs out between packets rather than at the read deadline.
+		expireVideoHolds()
 		relayRx.Add(1)
 		rawPkt := buf[:n]
 		pkt, groupWrapped, groupValid := relay.UnwrapGroupForwardingPacket(rawPkt)
@@ -1061,27 +1270,13 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				videoState = &videoReceiveState{orientation: -1}
 				videoReceiveStates[media.receiver] = videoState
 			}
+			videoState.participant = media
+			videoState.participant.Payload = nil
 			videoReception.Observe(vh.Ssrc, vh.SequenceNumber, vh.Timestamp, uint64(time.Now().UnixMilli()), 90000)
 			videoReception.CountPayload(vh.Ssrc, len(media.Payload))
-			if vh.VideoExtension != nil {
-				orientation := vh.VideoExtension.DisplayOrientation()
-				if orientation != videoState.orientation {
-					videoState.orientation = orientation
-					if sink, ok := callVideoSink(call).(VideoOrientationSink); ok {
-						sink.SetOrientation(orientation)
-					}
-					log.Debug().
-						Int("orientation", orientation).
-						Uint8("media_frame_info", vh.VideoExtension.MediaFrameInfo).
-						Msg("updated peer video orientation from RTP")
-					e.c.diag.Emit("video", map[string]any{
-						"event": "orientation", "orientation": orientation,
-						"media_frame_info": vh.VideoExtension.MediaFrameInfo,
-					})
-				}
-			}
+			// UnprotectVideo authenticated the header, so its length is known to fit.
+			headerLen, _ := rtp.RtpHeaderByteLength(pkt)
 			if videoWirePacket < videoWirePacketLimit {
-				headerLen, _ := rtp.RtpHeaderByteLength(pkt)
 				_, extension, _ := rtp.RtpExtensionProfileAndData(pkt)
 				e.c.diag.Emit("video_wire", map[string]any{
 					"event": "packet", "direction": "in", "call_id": callID,
@@ -1094,63 +1289,49 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				})
 			}
 			videoWirePacket++
-			frame, complete, recoveryNeeded := videoState.assembler.Push(
-				vh.SequenceNumber,
-				vh.Marker,
-				media.Payload,
-			)
-			if recoveryNeeded && shouldSendVideoPLI(lastVideoPLI, vh.Ssrc, time.Now()) {
-				packet, feedbackErr := videoRtcp.pictureLossIndication(vh.Ssrc)
-				if feedbackErr == nil {
-					_, feedbackErr = ch.Send(packet)
-				}
-				if feedbackErr != nil {
-					log.Warn().Err(feedbackErr).Uint32("ssrc", vh.Ssrc).Msg("failed to request video keyframe after RTP loss")
-				}
-			}
-			if complete {
-				if videoWireFrame < videoWireFrameLimit {
-					e.c.diag.Emit("video_wire", map[string]any{
-						"event": "access_unit", "direction": "in", "call_id": callID,
-						"frame": videoWireFrame, "ssrc": vh.Ssrc, "rtp_ts": vh.Timestamp,
-						"idr": rtp.AUHasIDR(frame), "bytes": len(frame),
-					})
-				}
-				videoWireFrame++
-				e.c.diag.Emit("video", map[string]any{"event": "frame", "ssrc": vh.Ssrc, "bytes": len(frame)})
-				deliveredParticipantFrame := false
-				if call != nil {
-					deliveredParticipantFrame = call.dispatchParticipantVideoFrame(ParticipantVideoFrame{
-						ParticipantID: media.ParticipantID,
-						Sender:        media.UserJID,
-						Device:        media.DeviceJID,
-						PID:           media.PID,
-						HasPID:        media.HasPID,
-						SSRC:          vh.Ssrc,
-						Orientation:   videoState.orientation,
-						AccessUnit:    frame,
-					})
-				}
-				if sink := callVideoSink(call); sink != nil {
-					if err := sink.WriteVideo(frame); err != nil {
-						log.Warn().Err(err).Uint32("ssrc", vh.Ssrc).Int("bytes", len(frame)).Msg("failed to write WhatsApp video frame to sink")
-					} else {
-						if videoFrameIn == 0 {
-							log.Info().Uint32("ssrc", vh.Ssrc).Int("bytes", len(frame)).Msg("first WhatsApp video frame written to sink")
-						}
-						videoFrameIn++
-					}
-				} else if !deliveredParticipantFrame {
-					if videoSinkMissing == 0 {
-						log.Warn().Uint32("ssrc", vh.Ssrc).Int("bytes", len(frame)).Msg("WhatsApp video frame arrived with no sink attached")
-					}
-					videoSinkMissing++
-				}
-			}
+			// A 1:1 call's packets go through the hold first: one behind a sequence gap waits for
+			// the gap to be filled by a late packet or one rebuilt from the peer's repair packets.
+			plain := make([]byte, 0, headerLen+len(media.Payload))
+			plain = append(append(plain, pkt[:headerLen]...), media.Payload...)
+			released := videoState.release(holdNow(), !groupMode.Load(), vh.SequenceNumber, plain)
+			handVideoOn(media.receiver, videoState, released, videoState.hold.TakeStats())
 			if vidIn++; vidIn == 1 {
 				log.Info().Uint32("ssrc", vh.Ssrc).Msg("first video RTP demuxed from relay (NOT VALIDATED)")
 				e.c.diag.Emit("meta", map[string]any{"event": "first_video_rtp_in", "call_id": callID, "ssrc": vh.Ssrc})
 			}
+			continue
+		}
+		// The peer's video FEC: rebuild what its video lost. Only a 1:1 call's, as whatsapp-rust
+		// reads them; a group call's video goes straight to reassembly.
+		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/engine.rs#L3531-L3566
+		if kind == mediaPayloadVideoFEC {
+			if groupMode.Load() {
+				e.c.diag.Emit("video", map[string]any{"event": "fec_ignored_group", "ssrc": vh.Ssrc, "seq": vh.SequenceNumber})
+				continue
+			}
+			media, ok := audioReceivers.UnprotectVideoFEC(pkt)
+			if !ok {
+				if videoFECUnprotectFail++; videoFECUnprotectFail == 1 {
+					log.Warn().Uint32("ssrc", vh.Ssrc).Uint16("seq", vh.SequenceNumber).Msg("video FEC RTP arrived but failed to unprotect")
+				}
+				e.c.diag.Emit("video", map[string]any{"event": "fec_unprotect_failed", "ssrc": vh.Ssrc, "seq": vh.SequenceNumber})
+				continue
+			}
+			if videoFECIn++; videoFECIn == 1 {
+				log.Info().Uint32("ssrc", media.Header.Ssrc).Msg("first video FEC repair packet received")
+			}
+			videoState := videoReceiveStates[media.receiver]
+			if videoState == nil {
+				// No video from this participant yet: nothing it could rebuild is wanted.
+				continue
+			}
+			released := videoState.hold.Repair(holdNow(), media.receiver.videoSSRC, media.Payload)
+			holdStats := videoState.hold.TakeStats()
+			e.c.diag.Emit("video", map[string]any{
+				"event": "fec_repair", "ssrc": media.Header.Ssrc, "seq": media.Header.SequenceNumber,
+				"recovered": holdStats.PacketsRecovered, "released": len(released),
+			})
+			handVideoOn(media.receiver, videoState, released, holdStats)
 			continue
 		}
 		if kind != mediaPayloadAudio {
@@ -1219,6 +1400,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		}
 		if rtpIn == 40 || rtpIn%500 == 0 {
 			logDecodeSummary()
+			if vidIn > 0 {
+				logVideoFECSummary()
+			}
 		}
 	}
 }

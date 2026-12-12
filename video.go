@@ -32,6 +32,23 @@ type VideoOrientationSink interface {
 	SetOrientation(orientation int)
 }
 
+// VideoTimestampSink is a VideoSink that also takes each access unit's RTP timestamp (H.264's
+// 90 kHz clock), so the consumer can time frames by the sender's clock rather than by when they
+// arrived. When the call's sink implements it, WriteVideoAt is called in place of WriteVideo.
+// Two pictures the peer sent on one RTP timestamp still get timestamps of their own, apart by
+// the media time offset it stamped them with.
+type VideoTimestampSink interface {
+	WriteVideoAt(accessUnit []byte, rtpTimestamp uint32) error
+}
+
+// writeVideoSink hands one access unit to sink, with its timestamp when sink takes one.
+func writeVideoSink(sink VideoSink, accessUnit []byte, rtpTimestamp uint32) error {
+	if timed, ok := sink.(VideoTimestampSink); ok {
+		return timed.WriteVideoAt(accessUnit, rtpTimestamp)
+	}
+	return sink.WriteVideo(accessUnit)
+}
+
 // VideoSinkFunc adapts a plain function to a VideoSink (Close is a no-op).
 type VideoSinkFunc func(accessUnit []byte)
 
@@ -66,6 +83,9 @@ type ParticipantVideoFrame struct {
 	SSRC          uint32
 	Orientation   int
 	AccessUnit    []byte
+	// Timestamp is the access unit's RTP timestamp on H.264's 90 kHz clock, as
+	// VideoTimestampSink.WriteVideoAt receives it.
+	Timestamp uint32
 }
 
 func cloneParticipantVideoFrame(frame ParticipantVideoFrame) ParticipantVideoFrame {

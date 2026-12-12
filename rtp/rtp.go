@@ -283,6 +283,37 @@ func ParseWhatsappVideoExtension(data []byte) (*VideoRtpExtension, bool) {
 	return parsed, true
 }
 
+// ParseWhatsappMediaTimeOffset reads the media time offset (one-byte extension element 6,
+// VideoRtpExtension.ShortOffset) on its own, without the other 0xdebe elements
+// ParseWhatsappVideoExtension requires: a signed millisecond offset from the RTP timestamp.
+// Packets of one picture carry the same value, or one 1 ms later. A truncated element ends the
+// scan.
+func ParseWhatsappMediaTimeOffset(data []byte) (int16, bool) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L304-L329
+	profile, ext, ok := RtpExtensionProfileAndData(data)
+	if !ok || profile != WhatsappRtpExtensionProfile {
+		return 0, false
+	}
+	for offset := 0; offset < len(ext); {
+		header := ext[offset]
+		offset++
+		id := header >> 4
+		if id == 0 {
+			continue
+		}
+		length := int(header&0x0f) + 1
+		if offset+length > len(ext) {
+			return 0, false
+		}
+		value := ext[offset : offset+length]
+		offset += length
+		if id == 6 && length == 2 {
+			return int16(binary.BigEndian.Uint16(value)), true
+		}
+	}
+	return 0, false
+}
+
 // IsRtpVersion2 reports a version-2 RTP packet.
 func IsRtpVersion2(data []byte) bool {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/rtp.rs#L129-L131

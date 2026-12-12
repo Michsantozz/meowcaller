@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"slices"
 	"testing"
 )
 
@@ -148,6 +149,189 @@ func TestFECSenderHalvesItsGroupUnderLoss(t *testing.T) {
 	sender.ObserveLoss(5)
 	if got := sender.GroupSize(); got != 8 {
 		t.Fatalf("group at the threshold is %d, want 8", got)
+	}
+}
+
+// The receiving half: ported from whatsapp-rust's fec.rs tests.
+// https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/fec.rs#L653-L785
+
+func fecBit(b bool) byte {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// writeFECHeader encodes h with the shortest mask that holds its highest protected packet, as
+// whatsapp-rust's FecHeader::write_into does: nil for an empty mask or one past the 109 packets
+// the longest mask names.
+func writeFECHeader(h FECHeader) []byte {
+	highest := -1
+	for bit := 0; bit < 128; bit++ {
+		if h.Mask[bit/64]>>(bit%64)&1 != 0 {
+			highest = bit
+		}
+	}
+	blocks, capacity := 0, 0
+	for i, width := range fecMaskBlockBits {
+		capacity += width
+		if highest >= 0 && highest < capacity {
+			blocks = i + 1
+			break
+		}
+	}
+	if blocks == 0 {
+		return nil
+	}
+	out := []byte{fecBit(h.Padding)<<5 | fecBit(h.Extension)<<4 | h.CSRCCount&0x0f, fecBit(h.Marker)<<7 | h.PayloadType&0x7f}
+	out = binary.BigEndian.AppendUint16(out, h.Length)
+	out = binary.BigEndian.AppendUint32(out, h.Timestamp)
+	out = append(out, 1, 0, 0, 0)
+	out = binary.BigEndian.AppendUint32(out, h.ProtectedSSRC)
+	out = binary.BigEndian.AppendUint16(out, h.SequenceBase)
+	// A bit string, k bit first in each block, most significant bit first.
+	mask := make([]byte, fecMaskLens[blocks-1])
+	position, index := 0, 0
+	for block, width := range fecMaskBlockBits[:blocks] {
+		if block+1 == blocks {
+			mask[position/8] |= 0x80 >> (position % 8)
+		}
+		position++
+		for i := 0; i < width; i++ {
+			if h.Mask[index/64]>>(index%64)&1 != 0 {
+				mask[position/8] |= 0x80 >> (position % 8)
+			}
+			position++
+			index++
+		}
+	}
+	return append(out, mask...)
+}
+
+func TestFECHeaderOfAnIPhoneNamesItsBaseAsBitZero(t *testing.T) {
+	// An iPhone's repair packet named base 9 and mask 0xff00 and carried packet 15's timestamp;
+	// the other fields here are illustrative.
+	header, err := hex.DecodeString("00e100000007fc56")
+	if err != nil {
+		t.Fatal(err)
+	}
+	header = append(header, 1, 0, 0, 0)
+	header = binary.BigEndian.AppendUint32(header, 0x01020304)
+	header = binary.BigEndian.AppendUint16(header, 9)
+	header = append(header, 0xff, 0x00)
+	parsed, length, ok := ParseFECHeader(header)
+	if !ok || length != 20 {
+		t.Fatalf("parse = (%d, %v), want (20, true)", length, ok)
+	}
+	if parsed.SequenceBase != 9 || parsed.Timestamp != 523350 || parsed.ProtectedSSRC != 0x01020304 {
+		t.Fatalf("parsed %+v", parsed)
+	}
+	if got, want := parsed.Protected(), []uint16{9, 10, 11, 12, 13, 14, 15}; !slices.Equal(got, want) {
+		t.Fatalf("protected %v, want %v", got, want)
+	}
+	if !parsed.Marker || parsed.PayloadType != 97 {
+		t.Fatalf("marker %v, payload type %d", parsed.Marker, parsed.PayloadType)
+	}
+	if got := writeFECHeader(parsed); !bytes.Equal(got, header) {
+		t.Fatalf("re-encoded %x, want %x", got, header)
+	}
+}
+
+func TestFECHeadersRoundTripThroughEveryMaskLength(t *testing.T) {
+	for _, c := range []struct {
+		mask   [2]uint64
+		length int
+	}{
+		{[2]uint64{1, 0}, 20},
+		{[2]uint64{1<<15 - 1, 0}, 20},
+		{[2]uint64{1 << 15, 0}, 24},
+		{[2]uint64{1<<46 - 1, 0}, 24},
+		{[2]uint64{1 << 46, 0}, 32},
+		{[2]uint64{^uint64(0), 1<<45 - 1}, 32},
+		{[2]uint64{0b1010_0110 | 1<<40, 1 << 36}, 32},
+	} {
+		header := FECHeader{
+			Padding: true, CSRCCount: 3, Marker: true, PayloadType: 97, Length: 0x1234,
+			Timestamp: 0xdeadbeef, ProtectedSSRC: 0x01020304, SequenceBase: 65530, Mask: c.mask,
+		}
+		out := writeFECHeader(header)
+		if len(out) != c.length {
+			t.Fatalf("mask %x encoded to %d bytes, want %d", c.mask, len(out), c.length)
+		}
+		parsed, length, ok := ParseFECHeader(out)
+		if !ok || length != c.length || parsed != header {
+			t.Fatalf("mask %x parsed (%+v, %d, %v), want (%+v, %d, true)", c.mask, parsed, length, ok, header, c.length)
+		}
+	}
+	if writeFECHeader(FECHeader{Mask: [2]uint64{0, 1 << 45}}) != nil {
+		t.Fatal("a mask past 109 packets was encoded")
+	}
+}
+
+func TestFECHeaderRejectsWhatItCannotRead(t *testing.T) {
+	good := writeFECHeader(FECHeader{ProtectedSSRC: 1, SequenceBase: 1, Mask: [2]uint64{1 << 20, 0}})
+	if _, _, ok := ParseFECHeader(good); !ok {
+		t.Fatal("a two-block mask did not parse")
+	}
+	for name, mutate := range map[string]func([]byte) []byte{
+		"retransmission":       func(b []byte) []byte { b[0] |= 0x80; return b },
+		"fixed offset":         func(b []byte) []byte { b[0] |= 0x40; return b },
+		"two streams":          func(b []byte) []byte { b[8] = 2; return b },
+		"mask cut short":       func(b []byte) []byte { return b[:len(b)-1] },
+		"no final k bit":       func(b []byte) []byte { b[18+2] &^= 0x80; return b[:18+6] },
+		"shorter than a block": func(b []byte) []byte { return b[:19] },
+	} {
+		if _, _, ok := ParseFECHeader(mutate(bytes.Clone(good))); ok {
+			t.Fatalf("%s: parsed", name)
+		}
+	}
+}
+
+func TestFECFullGroupHasAnAllOnesMaskAndWrapsItsSequenceNumbers(t *testing.T) {
+	var packets [][]byte
+	for i := 0; i < 15; i++ {
+		packets = append(packets, fecVideoPacket(uint16(65530+i), 9000, i == 14, 100+i))
+	}
+	payload := EncodeFECPayload(packets)
+	if !bytes.Equal(payload[18:20], []byte{0xff, 0xff}) {
+		t.Fatalf("mask %x, want ffff", payload[18:20])
+	}
+	header, _, ok := ParseFECHeader(payload)
+	if !ok {
+		t.Fatal("the repair header did not parse")
+	}
+	protected := header.Protected()
+	if len(protected) != 15 || protected[0] != 65530 || protected[14] != 8 {
+		t.Fatalf("protected %v, want 65530 through 8", protected)
+	}
+}
+
+func TestFECRecoversAnyOneLostPacketByteForByte(t *testing.T) {
+	var packets [][]byte
+	for i := 0; i < 9; i++ {
+		packets = append(packets, fecVideoPacket(uint16(700+i), uint32(3000*(i/3)), i%3 == 2, 40+97*i))
+	}
+	// Padding and a CSRC change the P and CC bits, which come back from the parity too.
+	packets[4][0] |= 0x20
+	packets[6][0] = packets[6][0]&0xf0 | 0x01
+	payload := EncodeFECPayload(packets)
+	for lost := range packets {
+		var received [][]byte
+		for i, packet := range packets {
+			if i != lost {
+				received = append(received, packet)
+			}
+		}
+		got, ok := RecoverFECPacket(payload, received)
+		if !ok || !bytes.Equal(got, packets[lost]) {
+			t.Fatalf("packet %d: rebuilt (%x, %v), want %x", lost, got, ok, packets[lost])
+		}
+	}
+	if _, ok := RecoverFECPacket(payload, packets[2:]); ok {
+		t.Fatal("rebuilt with two packets missing")
+	}
+	if _, ok := RecoverFECPacket(payload, packets); ok {
+		t.Fatal("rebuilt with nothing missing")
 	}
 }
 

@@ -242,6 +242,8 @@ const (
 	mediaPayloadAudio
 	mediaPayloadVideo
 	mediaPayloadAppData
+	// mediaPayloadVideoFEC is a repair packet of the peer's video FEC stream.
+	mediaPayloadVideoFEC
 )
 
 func classifyMediaPayload(header rtp.RtpHeader) mediaPayloadKind {
@@ -250,6 +252,8 @@ func classifyMediaPayload(header rtp.RtpHeader) mediaPayloadKind {
 		return mediaPayloadAppData
 	case header.PayloadType == rtp.RtpPayloadTypeH264:
 		return mediaPayloadVideo
+	case header.PayloadType == rtp.RtpPayloadTypeVideoFEC:
+		return mediaPayloadVideoFEC
 	case rtp.IsWhatsappOpusRtpPayload(header.PayloadType):
 		return mediaPayloadAudio
 	default:

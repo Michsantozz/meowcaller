@@ -10,8 +10,9 @@ import "encoding/binary"
 // packet of the group rebuilds it from the others and the repair packet, without a
 // retransmission or a keyframe. An iPhone never asks for a retransmission and depends on it.
 //
-// Only the sender's side is here, and only the two-byte mask it ever writes (a group spans at
-// most 15 sequence numbers).
+// The sender writes only the two-byte mask (a group spans at most 15 sequence numbers). The
+// receiving half, FECHeader and RecoverFECPacket, reads every mask length a peer may send;
+// fec_receive.go holds a receiver's packets behind a gap until one of them rebuilds the lost one.
 //
 // Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/15d30b5/wacore/src/voip/fec.rs
 
@@ -28,6 +29,17 @@ const (
 	// rtpFixedLen is the RTP fixed header the parity does not cover past its first eight bytes
 	// (the sequence number comes from the mask, the SSRC from the repair header).
 	rtpFixedLen = 12
+	// fecFixedLen is the repair header from R/F through the reserved word, before the stream
+	// block; fecStreamLen is one protected stream's SSRC and base sequence number.
+	fecFixedLen  = 12
+	fecStreamLen = 6
+)
+
+// fecMaskBlockBits is each mask block's width in mask bits after its k bit, and fecMaskLens the
+// mask's length in bytes with one, two and three blocks.
+var (
+	fecMaskBlockBits = [3]int{15, 31, 63}
+	fecMaskLens      = [3]int{2, 6, 14}
 )
 
 // VideoFECConfig says how much forward error correction a 1:1 call sends with its video.
@@ -336,4 +348,160 @@ func EncodeVideoFECHeader(last *RtpHeader, ssrc uint32, sequence uint16) []byte 
 		out = append(out, 0, 0, 0)
 	}
 	return out
+}
+
+// FECHeader is a parsed repair header for one protected stream.
+type FECHeader struct {
+	Padding   bool
+	Extension bool
+	CSRCCount uint8
+	Marker    bool
+	// PayloadType is the XOR of the protected packets' payload types.
+	PayloadType uint8
+	// Length is the XOR of the protected packets' lengths minus the 12-byte RTP fixed header.
+	Length        uint16
+	Timestamp     uint32
+	ProtectedSSRC uint32
+	SequenceBase  uint16
+	// Mask bit i (word i/64, bit i%64) set: the packet with sequence number SequenceBase+i is
+	// protected. The longest mask names 109 packets.
+	Mask [2]uint64
+}
+
+// ParseFECHeader parses the repair header at the start of a repair payload and returns it with
+// its length. ok is false for a retransmission (R=1), a fixed-offset mask (F=1), any number of
+// protected streams but one, or a mask whose last k bit is missing.
+func ParseFECHeader(data []byte) (header FECHeader, length int, ok bool) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/fec.rs#L140-L200
+	offset := fecFixedLen + fecStreamLen
+	if len(data) < offset || data[0]&0xc0 != 0 || data[8] != 1 {
+		return FECHeader{}, 0, false
+	}
+	blocks := 0
+	for {
+		if blocks == len(fecMaskLens) {
+			return FECHeader{}, 0, false
+		}
+		start := 0
+		if blocks > 0 {
+			start = fecMaskLens[blocks-1]
+		}
+		end := fecMaskLens[blocks]
+		if len(data) < offset+end {
+			return FECHeader{}, 0, false
+		}
+		blocks++
+		// The k bit leads the block just read; 1 ends the mask.
+		if data[offset+start]&0x80 != 0 {
+			break
+		}
+	}
+	// Walk the bit string, most significant bit first, k bits skipped: mask bit 0 first.
+	position, index := 0, 0
+	for _, width := range fecMaskBlockBits[:blocks] {
+		position++ // the k bit
+		for i := 0; i < width; i++ {
+			if data[offset+position/8]&(0x80>>(position%8)) != 0 {
+				header.Mask[index/64] |= 1 << (index % 64)
+			}
+			position++
+			index++
+		}
+	}
+	header.Padding = data[0]&0x20 != 0
+	header.Extension = data[0]&0x10 != 0
+	header.CSRCCount = data[0] & 0x0f
+	header.Marker = data[1]&0x80 != 0
+	header.PayloadType = data[1] & 0x7f
+	header.Length = binary.BigEndian.Uint16(data[2:4])
+	header.Timestamp = binary.BigEndian.Uint32(data[4:8])
+	header.ProtectedSSRC = binary.BigEndian.Uint32(data[12:16])
+	header.SequenceBase = binary.BigEndian.Uint16(data[16:18])
+	return header, offset + fecMaskLens[blocks-1], true
+}
+
+// Protected lists the sequence numbers the header protects, lowest mask bit first.
+func (h FECHeader) Protected() []uint16 {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/fec.rs#L202-L207
+	var out []uint16
+	for bit := 0; bit < 128; bit++ {
+		if h.Mask[bit/64]>>(bit%64)&1 != 0 {
+			out = append(out, h.SequenceBase+uint16(bit))
+		}
+	}
+	return out
+}
+
+// RecoverFECPacket rebuilds the one packet of a group that did not arrive, from the repair
+// payload and the other packets of its group (plaintext RTP, any order, none modified). ok is
+// false unless exactly one protected packet is missing from received.
+func RecoverFECPacket(payload []byte, received [][]byte) ([]byte, bool) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/fec.rs#L322-L378
+	header, headerLen, ok := ParseFECHeader(payload)
+	if !ok {
+		return nil, false
+	}
+	protected := header.Protected()
+	isProtected := func(sequence uint16) bool {
+		for _, p := range protected {
+			if p == sequence {
+				return true
+			}
+		}
+		return false
+	}
+	sequenceOf := func(packet []byte) (uint16, bool) {
+		sequence, ssrc, ok := rtpIdentity(packet)
+		return sequence, ok && ssrc == header.ProtectedSSRC
+	}
+	var lost uint16
+	missing := 0
+	for _, sequence := range protected {
+		found := false
+		for _, packet := range received {
+			if got, ok := sequenceOf(packet); ok && got == sequence {
+				found = true
+				break
+			}
+		}
+		if !found {
+			lost = sequence
+			missing++
+		}
+	}
+	if missing != 1 {
+		return nil, false
+	}
+	var head [8]byte
+	head[0] = payload[0] & 0x3f
+	head[1] = payload[1]
+	copy(head[4:8], payload[4:8])
+	length := header.Length
+	body := append([]byte(nil), payload[headerLen:]...)
+	for _, packet := range received {
+		sequence, ok := sequenceOf(packet)
+		if !ok || !isProtected(sequence) {
+			continue
+		}
+		for i := range head {
+			head[i] ^= packet[i]
+		}
+		tail := packet[rtpFixedLen:]
+		if len(tail) > 0xffff || len(body) < len(tail) {
+			return nil, false
+		}
+		length ^= uint16(len(tail))
+		for i, b := range tail {
+			body[i] ^= b
+		}
+	}
+	if int(length) > len(body) {
+		return nil, false
+	}
+	out := make([]byte, 0, rtpFixedLen+int(length))
+	out = append(out, rtpVersion<<6|head[0]&0x3f, head[1])
+	out = binary.BigEndian.AppendUint16(out, lost)
+	out = append(out, head[4:8]...)
+	out = binary.BigEndian.AppendUint32(out, header.ProtectedSSRC)
+	return append(out, body[:length]...), true
 }

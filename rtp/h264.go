@@ -4,7 +4,10 @@ package rtp
 //
 // Ported from WaCalls (jotadev66, MIT) feat/video-calls — the upstream sibling
 // pure-Go WhatsApp VoIP stack whose video support this is based on. See CREDITS in
-// README. Each function carries a // Source of truth: permalink to the WaCalls origin.
+// README. Each function carries a // Source of truth: permalink to the WaCalls origin, except
+// the access unit timestamp (h264PictureKey), which follows whatsapp-rust's depacketizer.
+
+import "math"
 
 const (
 	h264StapAType = 24 // STAP-A aggregation packet NAL type (RFC 6184 §5.7.1)
@@ -166,6 +169,66 @@ type H264Depacketizer struct {
 	overflow bool
 }
 
+// h264TicksPerMs is H.264's RTP clock in ticks per millisecond (RFC 6184 §5.1: 90 kHz).
+const h264TicksPerMs = 90
+
+// h264PictureKey is the picture an access unit holds: its RTP timestamp and, where the sender
+// sends one, its media time offset, from which the access unit's own timestamp is derived.
+//
+// The RTP timestamp alone does not always name a picture: an iPhone sender was observed sending
+// a new picture on the previous picture's RTP timestamp, its offset one frame interval later
+// (+65 to +70 ms at 15 fps). Pictures here end on their marker, so such a picture is still its
+// own access unit; the key gives it a timestamp of its own, its RTP timestamp moved by its
+// offset's advance over the first picture on that timestamp, so two pictures on one RTP
+// timestamp still reach playout a frame interval apart.
+type h264PictureKey struct {
+	timestamp uint32
+	// offset is the media time offset of the picture's first packet.
+	offset    int16
+	hasOffset bool
+	// baseOffset is the offset of the first picture on this RTP timestamp, which the output
+	// timestamp is measured from.
+	baseOffset    int16
+	hasBaseOffset bool
+	// minAdvance is the least the output timestamp is moved past the RTP timestamp: one tick past
+	// the picture before it on the same RTP timestamp, so pictures whose offsets say otherwise, or
+	// that carry none, still come out in order and on timestamps of their own.
+	minAdvance int32
+}
+
+func newH264PictureKey(timestamp uint32, offset int16, hasOffset bool) h264PictureKey {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/h264.rs#L526-L535
+	return h264PictureKey{timestamp: timestamp, offset: offset, hasOffset: hasOffset, baseOffset: offset, hasBaseOffset: hasOffset}
+}
+
+// nextOnTimestamp is the next picture on this one's RTP timestamp.
+func (k h264PictureKey) nextOnTimestamp(offset int16, hasOffset bool) h264PictureKey {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/h264.rs#L537-L545
+	next := k
+	next.offset, next.hasOffset = offset, hasOffset
+	next.minAdvance = k.advance()
+	if next.minAdvance < math.MaxInt32 {
+		next.minAdvance++
+	}
+	return next
+}
+
+// advance is how far, in RTP ticks, the output timestamp lies past the RTP timestamp.
+func (k h264PictureKey) advance() int32 {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/h264.rs#L547-L554
+	var byOffset int32
+	if k.hasOffset && k.hasBaseOffset {
+		byOffset = (int32(k.offset) - int32(k.baseOffset)) * h264TicksPerMs
+	}
+	return max(byOffset, k.minAdvance)
+}
+
+// outputTimestamp is the access unit's own timestamp on the 90 kHz clock.
+func (k h264PictureKey) outputTimestamp() uint32 {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/h264.rs#L556-L561
+	return k.timestamp + uint32(k.advance())
+}
+
 // H264AccessUnitAssembler reconstructs complete Annex-B access units while
 // withholding damaged interframes until an IDR restores decoder state.
 type H264AccessUnitAssembler struct {
@@ -174,21 +237,50 @@ type H264AccessUnitAssembler struct {
 	expectedSeq    uint16
 	hasSequence    bool
 	keyframeNeeded bool
+	// picture is the access unit being assembled, keyed from its first packet; last is the one
+	// the latest marker closed, which a picture on the same RTP timestamp is told apart from.
+	picture    h264PictureKey
+	hasPicture bool
+	last       h264PictureKey
+	hasLast    bool
 }
 
 // Push consumes one ordered RTP payload and returns a complete, decodable access
 // unit when the marker closes the frame.
 func (a *H264AccessUnitAssembler) Push(sequence uint16, marker bool, payload []byte) ([]byte, bool, bool) {
+	accessUnit, _, complete, recoveryNeeded := a.PushWithTimeOffset(sequence, 0, 0, false, marker, payload)
+	return accessUnit, complete, recoveryNeeded
+}
+
+// PushWithTimeOffset is Push for a packet with its RTP timestamp and, when hasOffset, the
+// sender's media time offset (WhatsApp's video RTP extension element 6, see
+// ParseWhatsappMediaTimeOffset). A complete access unit comes with its own timestamp on the
+// 90 kHz clock: its RTP timestamp, moved past the access unit before it when the two share one
+// (see h264PictureKey).
+func (a *H264AccessUnitAssembler) PushWithTimeOffset(sequence uint16, timestamp uint32, offset int16, hasOffset bool, marker bool, payload []byte) (accessUnit []byte, outputTimestamp uint32, complete bool, recoveryNeeded bool) {
 	// Source of truth: https://github.com/JotaDev66/WaCalls/blob/2d6a1f666426049a89ef9541414e771acdcf8a16/internal/voip/transport/h264_packet.go#L138-L210
-	recoveryNeeded := false
 	if a.hasSequence && sequence != a.expectedSeq {
 		recoveryNeeded = !a.keyframeNeeded
 		a.depacketizer = H264Depacketizer{}
 		a.accessUnit = nil
 		a.keyframeNeeded = true
+		// The packet after a gap begins whatever it is part of afresh.
+		a.hasPicture = false
 	}
 	a.hasSequence = true
 	a.expectedSeq = sequence + 1
+	if !a.hasPicture {
+		// An access unit that begins on the RTP timestamp of the one the last marker closed is
+		// the next picture on that timestamp: packets reach here in order, so it was sent after
+		// that picture's marker.
+		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/h264.rs#L823-L858
+		if a.hasLast && a.last.timestamp == timestamp {
+			a.picture = a.last.nextOnTimestamp(offset, hasOffset)
+		} else {
+			a.picture = newH264PictureKey(timestamp, offset, hasOffset)
+		}
+		a.hasPicture = true
+	}
 
 	for _, nalu := range a.depacketizer.Depacketize(payload) {
 		if len(a.accessUnit)+4+len(nalu) > maxAccessUnitBytes {
@@ -208,22 +300,24 @@ func (a *H264AccessUnitAssembler) Push(sequence uint16, marker bool, payload []b
 		a.keyframeNeeded = true
 	}
 	if !marker {
-		return nil, false, recoveryNeeded
+		return nil, 0, false, recoveryNeeded
 	}
 
-	accessUnit := a.accessUnit
+	accessUnit = a.accessUnit
 	a.accessUnit = nil
 	a.depacketizer = H264Depacketizer{}
+	picture := a.picture
+	a.last, a.hasLast, a.hasPicture = picture, true, false
 	if len(accessUnit) == 0 {
-		return nil, false, recoveryNeeded
+		return nil, 0, false, recoveryNeeded
 	}
 	if a.keyframeNeeded {
 		if !AUHasIDR(accessUnit) {
-			return nil, false, recoveryNeeded
+			return nil, 0, false, recoveryNeeded
 		}
 		a.keyframeNeeded = false
 	}
-	return accessUnit, true, recoveryNeeded
+	return accessUnit, picture.outputTimestamp(), true, recoveryNeeded
 }
 
 // Depacketize consumes one RTP payload and returns the NAL units it produced (zero for a

@@ -77,11 +77,15 @@ type participantAudioReceiver struct {
 	streamSSRCs   [9]uint32
 	videoSSRC     uint32
 	appDataSSRC   uint32
-	pipe          *MediaPipeline
-	videoPipe     *MediaPipeline
-	appDataPipe   *MediaPipeline
-	srtcp         *mediaSrtcpReceiver
-	decoder       participantAudioDecoder
+	// fecSSRC is the participant's video FEC stream (slot 3), read by fecPipe: a rollover counter
+	// of its own under the same receive keys as its video.
+	fecSSRC     uint32
+	pipe        *MediaPipeline
+	videoPipe   *MediaPipeline
+	appDataPipe *MediaPipeline
+	fecPipe     *MediaPipeline
+	srtcp       *mediaSrtcpReceiver
+	decoder     participantAudioDecoder
 }
 
 type installedGroupRawEpoch struct {
@@ -221,6 +225,17 @@ func (r *participantReceiveRegistry) newReceiver(userJID, deviceJID types.JID, p
 	if err != nil {
 		return nil, fmt.Errorf("meowcaller: create participant app-data receive pipeline: %w", err)
 	}
+	// The peer protects every one of its streams with its participant keys, its video FEC on
+	// stream slot 3 as well.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/session.rs#L629-L644
+	fecSSRC, err := rtp.DeriveWasmParticipantSsrc(r.callID, participantID, rtp.VideoFECSlotWord, r.log)
+	if err != nil {
+		return nil, fmt.Errorf("meowcaller: derive participant video FEC SSRC: %w", err)
+	}
+	fecPipe, err := NewMediaPipeline(r.callKey, r.selfLID, deviceJID.String(), fecSSRC, FrameSamples, WithLogger(r.log))
+	if err != nil {
+		return nil, fmt.Errorf("meowcaller: create participant video FEC receive pipeline: %w", err)
+	}
 	srtcpReceiver, err := newMediaSrtcpReceiver(r.callKey, deviceJID.String())
 	if err != nil {
 		return nil, fmt.Errorf("meowcaller: create participant SRTCP receiver: %w", err)
@@ -228,8 +243,8 @@ func (r *participantReceiveRegistry) newReceiver(userJID, deviceJID types.JID, p
 	return &participantAudioReceiver{
 		userJID: userJID, deviceJID: deviceJID, participantID: participantID,
 		pid: pid, hasPID: hasPID, ssrc: ssrc, streamSSRCs: streamSSRCs,
-		videoSSRC: videoSSRC, appDataSSRC: appDataSSRC,
-		pipe: pipe, videoPipe: videoPipe, appDataPipe: appDataPipe,
+		videoSSRC: videoSSRC, appDataSSRC: appDataSSRC, fecSSRC: fecSSRC,
+		pipe: pipe, videoPipe: videoPipe, appDataPipe: appDataPipe, fecPipe: fecPipe,
 		srtcp: srtcpReceiver, decoder: r.decoderFactory(),
 	}, nil
 }
@@ -508,6 +523,8 @@ func clearParticipantReceiverKeys(receiver *participantAudioReceiver) {
 	receiver.videoPipe.installRecvKeys(srtp.E2eSrtpKeys{})
 	receiver.appDataPipe.installSendKeys(srtp.E2eSrtpKeys{})
 	receiver.appDataPipe.installRecvKeys(srtp.E2eSrtpKeys{})
+	receiver.fecPipe.installSendKeys(srtp.E2eSrtpKeys{})
+	receiver.fecPipe.installRecvKeys(srtp.E2eSrtpKeys{})
 	receiver.srtcp.installKeys(srtp.E2eSrtpKeys{})
 }
 
@@ -698,6 +715,7 @@ func (r *participantReceiveRegistry) installPreparedGroupRawEpochLocked(prepared
 		receiver.pipe.installRecvKeysPreservingROC(keys)
 		receiver.videoPipe.installRecvKeysPreservingROC(keys)
 		receiver.appDataPipe.installRecvKeysPreservingROC(keys)
+		receiver.fecPipe.installRecvKeysPreservingROC(keys)
 		receiver.srtcp.installKeys(prepared.receiveRTCPKeys[receiver])
 	}
 	r.log.Info().
@@ -771,6 +789,38 @@ func (r *participantReceiveRegistry) UnprotectVideo(packet []byte) (unprotectedP
 	receiver.mu.Lock()
 	defer receiver.mu.Unlock()
 	authenticatedHeader, payload, ok := receiver.videoPipe.UnprotectAudio(packet)
+	if !ok {
+		return unprotectedParticipantMedia{}, false
+	}
+	return receiver.unprotectedMedia(authenticatedHeader, payload), true
+}
+
+// UnprotectVideoFEC authenticates and decrypts one packet of a participant's video FEC stream
+// (payload type rtp.RtpPayloadTypeVideoFEC): the payload is a repair payload. Only a 1:1 call
+// reads these, with one receiver in the roster, so the receiver is found by a scan rather than
+// a map of its own.
+func (r *participantReceiveRegistry) UnprotectVideoFEC(packet []byte) (unprotectedParticipantMedia, bool) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/engine.rs#L3531-L3550
+	header, ok := rtp.ParseRtpHeader(packet)
+	if !ok {
+		return unprotectedParticipantMedia{}, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var receiver *participantAudioReceiver
+	for _, candidate := range r.byDeviceID {
+		if candidate.fecSSRC == header.Ssrc {
+			receiver = candidate
+			break
+		}
+	}
+	if receiver == nil {
+		r.log.Debug().Uint32("ssrc", header.Ssrc).Msg("dropping video FEC from inactive participant SSRC")
+		return unprotectedParticipantMedia{}, false
+	}
+	receiver.mu.Lock()
+	defer receiver.mu.Unlock()
+	authenticatedHeader, payload, ok := receiver.fecPipe.UnprotectAudio(packet)
 	if !ok {
 		return unprotectedParticipantMedia{}, false
 	}
