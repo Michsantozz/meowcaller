@@ -260,6 +260,11 @@ func (e *engine) maybeStartMedia(callID string) {
 		defer clear(callKey)
 		if err := e.runMedia(mctx, callID, call, callKey, selfLID, peerLID, rd, inbound); err != nil {
 			e.c.log.Warn().Err(err).Str("call_id", callID).Msg("media ended")
+			// The media loop never starts twice: one that stopped while the call is still
+			// on leaves it with no media for good.
+			if mctx.Err() == nil {
+				e.failMedia(callID, EndReasonMediaFailed)
+			}
 		}
 	}()
 }
@@ -641,6 +646,16 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			if relayRx.Load() == 0 {
 				log.Warn().Dur("after", d).Msg("relay silent after allocate, no bytes back yet (allocate undelivered or rejected)")
 			}
+		}
+		// A relay that never answered the allocate bridges nothing: the call has no media.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(relaySilenceTimeout - 900*time.Millisecond):
+		}
+		if relayRx.Load() == 0 {
+			log.Warn().Dur("after", relaySilenceTimeout).Msg("relay never answered the allocate")
+			e.failMedia(callID, EndReasonMediaFailed)
 		}
 	}()
 

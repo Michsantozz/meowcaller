@@ -37,6 +37,9 @@ type engine struct {
 	sendCallNode    func(context.Context, waBinary.Node) error
 	requestCallNode func(context.Context, waBinary.Node, string) (*waBinary.Node, error)
 	rawCallHookErr  error
+	// Inbound offers that waited too long in the server's queue to ring, by call-id, with the
+	// seconds they waited (noteOfferAge).
+	staleOffers map[string]int
 }
 
 // engineCall is the engine's per-call state: the public Call handle plus the inputs
@@ -85,6 +88,12 @@ type engineCall struct {
 	// did not answer (dismissRingingSiblings); taken once, so a repeated <accept> does
 	// not dismiss twice.
 	ringDevices []types.JID
+	// When the outgoing 1:1 offer went out, the callee devices that started ringing
+	// (<preaccept>) and the ones that answered busy (engine_lifecycle.go).
+	offeredAt   time.Time
+	preaccepted []types.JID
+	busyDevices []types.JID
+	busyReason  string
 
 	// The callee <accept> is deferred until the caller's <mute_v2> arrives.
 	acceptPending bool
@@ -522,6 +531,7 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 	m.localVideo = opts.Video
 	m.remoteVideo = opts.Video
 	m.ringDevices = devices
+	m.offeredAt = time.Now()
 	m.inviteSelfDevice = groupCallDevice{
 		JID: self, CapabilityVersion: 1,
 		Capability: append([]byte(nil), signaling.CapabilityOffer...),
@@ -539,6 +549,7 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 	}
 	e.c.log.Info().Str("call_id", callID).Bool("video", opts.Video).Msg("offer sent; media starts when the relay endpoint arrives")
 	e.c.diag.Emit("meta", map[string]any{"event": "offer_sent", "call_id": callID, "peer_lid": peerLID.String(), "direction": "out", "video": opts.Video})
+	e.watchOfferRelay(callID, m)
 	return call, nil
 }
 
@@ -547,6 +558,16 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 // preparation step, independent of the later Answer/Reject), and fires the
 // OnIncomingCall listener. Only the <accept> is deferred to Answer.
 func (e *engine) onOffer(ev *events.CallOffer) {
+	// An offer that waited 30 s or more in the offline queue does not ring, as on WA Web.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/src/voip/call_ingress.rs#L325-L357
+	if queued, stale := e.takeStaleOffer(ev.CallID); stale {
+		e.c.log.Warn().Str("call_id", ev.CallID).Str("from", ev.From.String()).Int("queued_secs", queued).
+			Msg("ignoring a stale offer from the offline queue; not a live call")
+		e.c.diag.Emit("meta", map[string]any{
+			"event": "stale_offer", "call_id": ev.CallID, "from": ev.From.String(), "queued_secs": queued,
+		})
+		return
+	}
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/33854919e64bdd4b053054ac9764d8fc63027b57/datasheets/voip-group-invite-accept.md#L28-L40
 	groupSnapshot, isGroup, groupErr := signaling.ParseGroupInviteSnapshot(ev.Data)
 	if groupErr != nil {
@@ -564,6 +585,19 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 	oag := ev.Data.AttrGetter()
 	if oag.OptionalString("is_call_ended") == "1" || oag.OptionalString("terminate_reason") != "" {
 		e.c.log.Warn().Str("call_id", ev.CallID).Msg("ignoring already-ended offer; not a live call")
+		// The call it names may be ringing here: it is over.
+		e.finishCall(ev.CallID, oag.OptionalString("terminate_reason"))
+		return
+	}
+
+	// The server delivers an offer again when its ack was lost. The call it names is already
+	// ringing or answered here: a second one under the same id would replace its key and
+	// ring it again.
+	e.mu.Lock()
+	known := e.calls[ev.CallID] != nil && e.calls[ev.CallID].call != nil
+	e.mu.Unlock()
+	if known {
+		e.c.log.Warn().Str("call_id", ev.CallID).Str("from", ev.From.String()).Msg("ignoring a repeated offer for a call already here")
 		return
 	}
 
@@ -786,20 +820,12 @@ func (e *engine) reject(c *Call) error {
 	return nil
 }
 
-// hangup ends a call (either direction) and tears down its media.
+// hangup ends a call (either direction) and tears down its media. An outgoing call nobody
+// answered is told to every device it rang (terminateTargets).
 func (e *engine) hangup(c *Call) error {
-	m := e.lookup(c.id)
-	to, creator := c.peer, c.peer
-	if m != nil {
-		to, creator = m.from, m.creator
-	}
-	term := signaling.BuildTerminate(&signaling.TerminateParams{CallID: c.id, To: to, CallCreator: creator})
-	term.Attrs["id"] = e.nextCallNodeID()
+	targets, creator := e.terminateTargets(c)
 	e.finishCall(c.id, "hangup")
-	if err := e.transmitCallNode(context.Background(), term); err != nil {
-		return fmt.Errorf("send terminate: %w", err)
-	}
-	return nil
+	return e.sendTerminates(c.id, creator, targets)
 }
 
 // onRelay records relay data from a relaylatency/transport/ack stanza and starts media
@@ -889,13 +915,17 @@ func (e *engine) onPreAccept(ev *events.CallPreAccept) {
 	if m.call != nil && m.call.State() == CallPhaseCalling {
 		m.call.setPhase(CallPhaseRinging)
 	}
-	if device, ok := inviteDeviceCapability(ev.From, ev.Data); ok {
-		e.mu.Lock()
-		if current := e.calls[ev.CallID]; current != nil {
+	device, hasCapability := inviteDeviceCapability(ev.From, ev.Data)
+	e.mu.Lock()
+	if current := e.calls[ev.CallID]; current != nil {
+		if hasCapability {
 			current.invitePeerDevice = device
 		}
-		e.mu.Unlock()
+		if !ev.From.IsEmpty() && !hasCallDevice(current.preaccepted, ev.From) {
+			current.preaccepted = append(current.preaccepted, ev.From)
+		}
 	}
+	e.mu.Unlock()
 	e.c.log.Info().
 		Str("call_id", ev.CallID).
 		Str("from", ev.From.String()).
@@ -954,7 +984,7 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 		}
 	}
 	e.mu.Unlock()
-	e.dismissRingingSiblings(ev.CallID, m.creator, ev.From, siblings)
+	e.dismissRingingSiblings(ev.CallID, m.creator, ev.From, siblings, terminateReasonAcceptedElsewhere)
 	e.sendCallerTransport(ev.CallID, ev.From, m.creator)
 	if rekeyPeer != nil {
 		if err := rekeyPeer(answeringPeer); err != nil {
@@ -1020,24 +1050,22 @@ func preferQualifiedPeer(current string, signaled types.JID) string {
 	return signaled.String()
 }
 
-// onReject tears down an outgoing call when the peer declines it.
 // terminateReasonAcceptedElsewhere tells a callee device that another of the callee's
 // devices answered the call.
 const terminateReasonAcceptedElsewhere = "accepted_elsewhere"
 
-// dismissRingingSiblings tells the callee devices that did not answer an outgoing call
-// to stop ringing. The dismissal is the caller's job: the callee never dismisses its own
+// dismissRingingSiblings tells the callee devices that did not answer (or decline) an
+// outgoing call to stop ringing, with why: accepted_elsewhere or rejected_elsewhere. The dismissal is the caller's job: the callee never dismisses its own
 // other devices, so one left ringing goes on until its own timeout.
 //
 // One <terminate> goes to each device JID, as WA Web sends it: the server routes call
 // signaling per device, and a <destination> block is only fanned out for an offer.
-func (e *engine) dismissRingingSiblings(callID string, creator, answerer types.JID, rung []types.JID) {
+func (e *engine) dismissRingingSiblings(callID string, creator, answerer types.JID, rung []types.JID, reason string) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/6e89a564cd3a28943df0e1896ec55120e59b21f8/src/voip/direct_ingress.rs#L499-L587
-	reason := terminateReasonAcceptedElsewhere
 	for _, device := range rung {
 		// Device identity, not JID equality: the device list and the <accept> can name
 		// the same device with a different agent.
-		if device.User == answerer.User && device.Server == answerer.Server && device.Device == answerer.Device {
+		if sameCallDevice(device, answerer) {
 			continue
 		}
 		term := signaling.BuildTerminate(&signaling.TerminateParams{
@@ -1050,21 +1078,6 @@ func (e *engine) dismissRingingSiblings(callID string, creator, answerer types.J
 		}
 		e.c.log.Debug().Str("call_id", callID).Str("device", device.String()).Msg("dismissed a ringing device of the peer")
 	}
-}
-
-func (e *engine) onReject(ev *events.CallReject) {
-	m := e.lookup(ev.CallID)
-	if m == nil {
-		return
-	}
-	e.c.log.Info().
-		Str("call_id", ev.CallID).
-		Str("from", ev.From.String()).
-		Msg("peer rejected call")
-	e.c.diag.Emit("meta", map[string]any{
-		"event": "peer_reject", "call_id": ev.CallID, "from": ev.From.String(),
-	})
-	e.finishCall(ev.CallID, "rejected")
 }
 
 // rlProbe is one relay candidate from a relaylatency probe.
@@ -1150,6 +1163,9 @@ func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
 		return false
 	}
 	switch kids[0].Tag {
+	case "offer":
+		e.noteOfferAge(callNode, &kids[0])
+		return false
 	case "group_update", "enc_rekey", "waiting_room_update", "user_action", "screen_share":
 		// Source of truth: https://github.com/purpshell/meowcaller/blob/36d54857c74e45ccb08f6444a32d2afa13f20be9/datasheets/group-video-reactions.md#L31-L56
 		ack, ok := signaling.BuildCallControlAck(callNode, kids[0].Tag)
