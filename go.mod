@@ -1,6 +1,6 @@
 module github.com/purpshell/meowcaller
 
-go 1.25.0
+go 1.27.4
 
 require (
 	github.com/hajimehoshi/go-mp3 v0.3.4
@@ -11,6 +11,7 @@ require (
 	github.com/pion/sctp v1.9.4
 	github.com/polymorfa/hypermeow v0.0.0-20260906031440-90f9e4ec2c88
 	github.com/rs/zerolog v1.35.1
+	github.com/thesyncim/gopus v0.2.3
 	google.golang.org/protobuf v1.36.11
 )
 
