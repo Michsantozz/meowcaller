@@ -110,6 +110,17 @@ type engineCall struct {
 	peerMlowWarned bool
 	// What each callee device of an outgoing 1:1 call stated, for an <accept> that omits it.
 	peerCapabilities []deviceCapability
+
+	// mediaCodec is the codec the call's audio runs on (call_audio_codec.go): MLow until a 1:1
+	// call decides otherwise, which it does once, on the offer for an incoming call and on the
+	// answering device's <accept> for an outgoing one. Group calls never decide and stay on MLow.
+	mediaCodec        AudioCodec
+	audioCodecDecided bool
+	// peerCodecCapabilities is peerCapabilities as the codec choice reads it, where a blob that
+	// could not be read is no statement (announcedCodecCapabilityBit).
+	peerCodecCapabilities []deviceCapability
+	// switchAudioCodec moves the running media to a codec; live while media runs, like rekeyPeer.
+	switchAudioCodec func(AudioCodec) error
 }
 
 // newEngine creates the engine for a Client.
@@ -662,10 +673,19 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 	// 1:1 offer reaches here: a group offer carries the inviting device's blob alone.
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip_control/signaling_plan.rs#L83-L124
 	warnMlow := m.setPeerMlow(announcedCapabilityBit(ev.Data, capabilityIndexMlowV1))
+	// So the call starts on its codec, decided here, before the <preaccept> announces it: no
+	// switch later, and no packet decoded under the wrong grammar. A blob that cannot be read
+	// keeps MLow. Our side is MLow whatever the offer's voip_settings says: the reference does
+	// not read them for this, and until now such a call ran on MLow.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/src/voip/facade.rs#L604-L610
+	m.mediaCodec = negotiatedAudioCodec(AudioCodecMlow, announcedCodecCapabilityBit(ev.Data, capabilityIndexMlowV1))
+	m.audioCodecDecided = true
+	audioCodec, peerMlow := m.mediaCodec, m.peerMlow
 	e.mu.Unlock()
 	if warnMlow {
 		e.warnPeerWithoutMlow(ev.CallID, ev.From, "offer")
 	}
+	e.noteCallAudioCodec(ev.CallID, ev.From, audioCodec, peerMlow, "offer")
 	if isVideo {
 		e.c.log.Info().Str("call_id", ev.CallID).Msg("inbound call advertises video")
 	}
@@ -674,7 +694,7 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 	// Answer/Reject decision. It keeps the offer alive and joins the relay election while
 	// the integrator decides — even a call the user goes on to decline has usually already
 	// been preaccepted.
-	if err := e.sendPreaccept(ev.CallID, ev.From, ev.CallCreator, isVideo); err != nil {
+	if err := e.sendPreaccept(ev.CallID, ev.From, ev.CallCreator, isVideo, audioCodec); err != nil {
 		e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Msg("preaccept failed")
 	}
 
@@ -731,18 +751,46 @@ func (e *engine) onGroupOffer(ev *events.CallOffer, update groupCallUpdate) {
 	}
 }
 
-// sendPreaccept sends the <preaccept> for an inbound call — a preparation step done
-// eagerly when the offer arrives (see onOffer), independent of the later Answer/Reject
-// decision. Video calls also advertise the H.264 decoder before the final accept.
-func (e *engine) sendPreaccept(callID string, to, creator types.JID, video bool) error {
-	pre := signaling.BuildPreaccept(
+// calleePreaccept builds an inbound 1:1 call's <preaccept>. Its capability announces the codec
+// the call runs on: on native Opus, index 31 is cleared, which tells the peer not to send MLow.
+// The <audio> rate is the same for both codecs and selects neither.
+func calleePreaccept(callID string, to, creator types.JID, wrapperID string, video bool, codec AudioCodec) waBinary.Node {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip_control/signaling_plan.rs#L136-L171
+	return signaling.BuildPreacceptWithCapability(
 		callID,
 		to,
 		creator,
-		e.c.wa.DangerousInternals().GenerateRequestID(),
+		wrapperID,
 		[]string{"16000"},
+		signaling.PreacceptCapability(video, codec == AudioCodecOpus),
 		video,
 	)
+}
+
+// calleeAccept builds an inbound 1:1 call's <accept> (see sendAccept for its format). A call on
+// MLow sends it unchanged. A call on native Opus adds what selects Opus at the peer: the
+// capability with index 31 cleared (an audio accept only; a video accept carries none) and its
+// own <voip_settings> turning MLow off.
+func calleeAccept(callID string, to, creator types.JID, video bool, codec AudioCodec) waBinary.Node {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip_control/signaling_plan.rs#L172-L192
+	params := &signaling.AcceptParams{
+		CallID: callID, To: to, CallCreator: creator,
+		AudioRates: []string{"16000"},
+		Metadata:   waBinary.Attrs{"peer_abtest_bucket_id_list": "125208,94276"},
+		Video:      video,
+	}
+	if codec == AudioCodecOpus {
+		params.Capability = signaling.StandardOpusAcceptCapability(video)
+		params.VoipSettings = signaling.StandardOpusVoipSettings
+	}
+	return signaling.BuildAccept(params)
+}
+
+// sendPreaccept sends the <preaccept> for an inbound call — a preparation step done
+// eagerly when the offer arrives (see onOffer), independent of the later Answer/Reject
+// decision. Video calls also advertise the H.264 decoder before the final accept.
+func (e *engine) sendPreaccept(callID string, to, creator types.JID, video bool, codec AudioCodec) error {
+	pre := calleePreaccept(callID, to, creator, e.c.wa.DangerousInternals().GenerateRequestID(), video, codec)
 	if err := e.c.wa.DangerousInternals().SendNode(context.Background(), pre); err != nil {
 		return fmt.Errorf("send preaccept: %w", err)
 	}
@@ -803,21 +851,17 @@ func (e *engine) sendAccept(callID string, to, creator types.JID) {
 		return
 	}
 	isVideo := m.localVideo || m.remoteVideo
+	codec := m.mediaCodec
 	m.acceptPending = false
 	e.mu.Unlock()
 
-	accept := signaling.BuildAccept(&signaling.AcceptParams{
-		CallID: callID, To: to, CallCreator: creator,
-		AudioRates: []string{"16000"},
-		Metadata:   waBinary.Attrs{"peer_abtest_bucket_id_list": "125208,94276"},
-		Video:      isVideo,
-	})
+	accept := calleeAccept(callID, to, creator, isVideo, codec)
 	accept.Attrs["id"] = e.c.wa.DangerousInternals().GenerateRequestID()
 	if err := e.c.wa.DangerousInternals().SendNode(context.Background(), accept); err != nil {
 		e.c.log.Error().Err(err).Str("call_id", callID).Msg("send accept failed")
 		return
 	}
-	e.c.log.Info().Str("call_id", callID).Bool("video", isVideo).Msg("accepted (after mute_v2)")
+	e.c.log.Info().Str("call_id", callID).Bool("video", isVideo).Str("codec", codec.String()).Msg("accepted (after mute_v2)")
 }
 
 // reject declines an inbound call.
@@ -939,6 +983,7 @@ func (e *engine) onPreAccept(ev *events.CallPreAccept) {
 		}
 		if !current.group {
 			current.notePeerCapability(ev.From, announcedCapabilityBit(ev.Data, capabilityIndexMlowV1))
+			current.notePeerCodecCapability(ev.From, announcedCodecCapabilityBit(ev.Data, capabilityIndexMlowV1))
 		}
 		if !ev.From.IsEmpty() && !hasCallDevice(current.preaccepted, ev.From) {
 			current.preaccepted = append(current.preaccepted, ev.From)
@@ -983,6 +1028,10 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 	var siblings []types.JID
 	var warnMlow bool
 	mlowStanza := "accept"
+	var codecDecided bool
+	var decidedCodec AudioCodec
+	var decidedPeer CapabilityBit
+	var switchCodec func(AudioCodec) error
 	answeringPeer := ev.From.String()
 	if current := e.calls[ev.CallID]; current != nil {
 		if !ev.From.IsEmpty() {
@@ -1005,12 +1054,28 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/src/voip/direct_ingress.rs#L232-L350
 		stated := announcedCapabilityBit(ev.Data, capabilityIndexMlowV1)
 		current.notePeerCapability(ev.From, stated)
+		codecStated := announcedCodecCapabilityBit(ev.Data, capabilityIndexMlowV1)
+		current.notePeerCodecCapability(ev.From, codecStated)
 		if current.answeredBy.IsEmpty() || sameCallDevice(current.answeredBy, ev.From) {
 			resolved := current.resolvePeerCapability(ev.From, stated)
 			if stated == CapabilityBitUnknown && resolved != CapabilityBitUnknown {
 				mlowStanza = "preaccept"
 			}
 			warnMlow = current.setPeerMlow(resolved)
+			// The codec is decided once, on the answering device's first <accept>. Our <offer>
+			// announced MLow, so the call stays on it unless that device cleared index 31 in a
+			// blob that can be read; a server voip_settings learned after the offer cannot change
+			// what the peer was told.
+			// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip_control/registry.rs#L3493-L3515
+			if !current.audioCodecDecided {
+				current.audioCodecDecided = true
+				codecDecided, decidedPeer = true, resolved
+				decidedCodec = negotiatedAudioCodec(AudioCodecMlow, current.resolvePeerCodecCapability(ev.From, codecStated))
+				if decidedCodec != current.mediaCodec {
+					current.mediaCodec = decidedCodec
+					switchCodec = current.switchAudioCodec
+				}
+			}
 		}
 		if answeringPeer != "" && answeringPeer != current.peerLID {
 			current.peerLID = answeringPeer
@@ -1018,8 +1083,21 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 		}
 	}
 	e.mu.Unlock()
+	// Media may already run on MLow from the offer's relay allocation. The codec moves first,
+	// before the rekey below, so the answering device's first packet is read under both the
+	// right keys and the right grammar. Media that has not started yet starts on mediaCodec.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/driver.rs#L1348-L1362
+	if switchCodec != nil {
+		if err := switchCodec(decidedCodec); err != nil {
+			e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Str("codec", decidedCodec.String()).
+				Msg("failed to switch call audio codec")
+		}
+	}
 	if warnMlow {
 		e.warnPeerWithoutMlow(ev.CallID, ev.From, mlowStanza)
+	}
+	if codecDecided {
+		e.noteCallAudioCodec(ev.CallID, ev.From, decidedCodec, decidedPeer, mlowStanza)
 	}
 	e.dismissRingingSiblings(ev.CallID, m.creator, ev.From, siblings, terminateReasonAcceptedElsewhere)
 	e.sendCallerTransport(ev.CallID, ev.From, m.creator)

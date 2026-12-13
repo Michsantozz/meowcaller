@@ -76,6 +76,39 @@ func IsOpusDtxPayload(payload []byte) bool {
 	}
 }
 
+// IsNativeOpusDtxPayload reports a native Opus DTX / comfort-noise frame by libopus's rule: any
+// payload of one or two bytes, or a short frame of the comfort-noise shapes. A call on native
+// Opus classifies its outbound frames with this, not with IsOpusDtxPayload, which carries MLow's
+// one-byte SID values and leaves a two-byte libopus DTX packet as speech.
+func IsNativeOpusDtxPayload(payload []byte) bool {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L135-L150
+	switch n := len(payload); {
+	case n == 0:
+		return false
+	case n <= 2:
+		return true
+	case n <= 15:
+		b0 := payload[0]
+		if (b0&0xf8) == 0x08 || b0 == 0x0a {
+			return true
+		}
+		return (b0&0xf0) == 0x30 && n <= 6
+	default:
+		return false
+	}
+}
+
+// AcceptsAudioPayloadType reports whether payloadType carries audio for a call whose audio runs
+// on native Opus (nativeOpus) or on the MLow profile. Native Opus has PT 120 only; MLow's RED
+// type 121 belongs to the MLow profile and is not audio a native Opus decoder can read.
+func AcceptsAudioPayloadType(payloadType uint8, nativeOpus bool) bool {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip_control/audio_format.rs#L156-L161
+	if nativeOpus {
+		return payloadType == RtpPayloadTypeOpus
+	}
+	return IsWhatsappOpusRtpPayload(payloadType)
+}
+
 // IsOpusMlowSpeechPayload reports mlow speech frames (20ms 0x48..0x4f or 60ms 0x50..0x57).
 func IsOpusMlowSpeechPayload(payload []byte) bool {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/rtp.rs#L49-L55
@@ -489,6 +522,10 @@ type RtpStream struct {
 	audioPacketIndex int
 	warpPiggyback    bool
 	log              zerolog.Logger
+
+	// nativeOpus marks a stream whose payloads are native Opus rather than MLow: no
+	// start-of-speech marker, and DTX by libopus's rule. The zero value is the MLow profile.
+	nativeOpus bool
 }
 
 // VideoRtpStream sequences WhatsApp video packets. All packets in one access unit
@@ -589,13 +626,27 @@ func (s *RtpStream) resolveWarpExtension(dtx bool) *uint32 {
 	return srtp.AudioPiggybackExtensionFor(idx, true, srtp.WarpPiggybackStartPacket)
 }
 
+// SetMlowProfile selects the send rules for the stream's payloads: the MLow profile (the
+// default) or native Opus. The payload type, the sequence and the timestamp step do not change,
+// so a call can move between the two mid-stream with no discontinuity in its headers.
+func (s *RtpStream) SetMlowProfile(enabled bool) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L574-L577
+	s.nativeOpus = !enabled
+	s.log.Debug().Uint32("ssrc", s.Ssrc).Bool("mlow_profile", enabled).Msg("rtp stream profile set")
+}
+
 // NextPacket builds the next RTP header for payload, latching the marker on the first speech frame.
 func (s *RtpStream) NextPacket(payload []byte, marker bool) RtpHeader {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/rtp.rs#L213-L234
 	dtx := IsOpusDtxPayload(payload)
+	// Native Opus is classified by libopus's DTX rule and sends no start-of-speech marker.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L601-L609
+	if s.nativeOpus {
+		dtx = IsNativeOpusDtxPayload(payload)
+	}
 	priming := IsOpusPrimingPayload(payload)
 	speech := !dtx && !priming
-	useMarker := marker || (speech && !s.speechStarted)
+	useMarker := marker || (!s.nativeOpus && speech && !s.speechStarted)
 	if speech {
 		s.speechStarted = true
 	}

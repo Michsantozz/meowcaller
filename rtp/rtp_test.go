@@ -603,3 +603,104 @@ func TestPlainRtpPayloadSkipsTheHeaderExtensionAndPadding(t *testing.T) {
 		t.Fatalf("payload %x read from a header with nothing behind it", got)
 	}
 }
+
+// A native Opus stream sends no start-of-speech marker, before or after DTX, and classifies its
+// frames by libopus's rule: a two-byte packet is DTX and carries the DTX extension word. The
+// timestamp step is the MLow one.
+// Ported from whatsapp-rust: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L1410-L1418
+func TestNativeOpusStreamSendsNoSpeechMarker(t *testing.T) {
+	s := NewRtpStream(0xabcd, 960, false)
+	s.SetMlowProfile(false)
+
+	sp := s.NextPacket(bytes.Repeat([]byte{0x58}, 80), false)
+	if sp.SequenceNumber != 1 || sp.Timestamp != 0 || sp.Marker || sp.ExtensionWord != nil {
+		t.Fatalf("first speech = (%d, %d, %v, %v), want (1, 0, false, nil)", sp.SequenceNumber, sp.Timestamp, sp.Marker, sp.ExtensionWord)
+	}
+	dtx := s.NextPacket([]byte{0x58, 0x01}, false)
+	if dtx.SequenceNumber != 2 || dtx.Timestamp != 960 || dtx.Marker {
+		t.Fatalf("dtx = (%d, %d, %v), want (2, 960, false)", dtx.SequenceNumber, dtx.Timestamp, dtx.Marker)
+	}
+	if dtx.ExtensionWord == nil || *dtx.ExtensionWord != WhatsappRtpExtensionDtxWord {
+		t.Fatalf("two-byte native Opus DTX extension word = %v, want %#x", dtx.ExtensionWord, WhatsappRtpExtensionDtxWord)
+	}
+	resumed := s.NextPacket(bytes.Repeat([]byte{0x58}, 80), false)
+	if resumed.SequenceNumber != 3 || resumed.Timestamp != 1920 || resumed.Marker {
+		t.Fatalf("speech after DTX = (%d, %d, %v), want (3, 1920, false)", resumed.SequenceNumber, resumed.Timestamp, resumed.Marker)
+	}
+	if explicit := s.NextPacket(bytes.Repeat([]byte{0x58}, 80), true); !explicit.Marker {
+		t.Fatal("a marker the caller asks for was dropped on native Opus")
+	}
+}
+
+// The MLow profile keeps its own rules: a two-byte frame that is not one of MLow's DTX shapes
+// is speech and latches the marker. Moving the stream to native Opus mid-call changes neither
+// the payload type, the sequence nor the timestamp step.
+func TestStreamProfileSwitchKeepsHeaderContinuity(t *testing.T) {
+	s := NewRtpStream(0xabcd, 960, false)
+	first := s.NextPacket([]byte{0x58, 0x01}, false)
+	if !first.Marker || first.ExtensionWord != nil {
+		t.Fatalf("MLow two-byte speech = (marker %v, ext %v), want (true, nil)", first.Marker, first.ExtensionWord)
+	}
+
+	s.SetMlowProfile(false)
+	next := s.NextPacket([]byte{0x58, 0x01}, false)
+	if next.PayloadType != first.PayloadType || next.SequenceNumber != first.SequenceNumber+1 || next.Timestamp != first.Timestamp+960 {
+		t.Fatalf("after the switch = (pt %d, seq %d, ts %d), want (pt %d, seq %d, ts %d)",
+			next.PayloadType, next.SequenceNumber, next.Timestamp, first.PayloadType, first.SequenceNumber+1, first.Timestamp+960)
+	}
+	if next.Marker || next.ExtensionWord == nil {
+		t.Fatalf("native Opus two-byte frame = (marker %v, ext %v), want DTX without a marker", next.Marker, next.ExtensionWord)
+	}
+}
+
+// libopus's DTX rule: every packet of one or two bytes, plus the short comfort-noise shapes.
+// Ported from whatsapp-rust: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/rtp.rs#L135-L150
+func TestIsNativeOpusDtxPayload(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload []byte
+		want    bool
+	}{
+		{"empty", nil, false},
+		{"one byte", []byte{0x78}, true},
+		{"two bytes", []byte{0x58, 0x01}, true},
+		{"three bytes of speech", []byte{0x78, 1, 2}, false},
+		{"0x08 shape at 15 bytes", append([]byte{0x08}, make([]byte, 14)...), true},
+		{"0x08 shape at 16 bytes", append([]byte{0x08}, make([]byte, 15)...), false},
+		{"0x0a shape", append([]byte{0x0a}, make([]byte, 9)...), true},
+		{"0x30 shape at 6 bytes", []byte{0x30, 1, 2, 3, 4, 5}, true},
+		{"0x30 shape at 7 bytes", []byte{0x30, 1, 2, 3, 4, 5, 6}, false},
+		{"speech", bytes.Repeat([]byte{0x58}, 80), false},
+	}
+	for _, tc := range cases {
+		if got := IsNativeOpusDtxPayload(tc.payload); got != tc.want {
+			t.Errorf("%s: IsNativeOpusDtxPayload(%x) = %v, want %v", tc.name, tc.payload, got, tc.want)
+		}
+	}
+	if IsOpusDtxPayload([]byte{0x58, 0x01}) {
+		t.Error("the MLow rule now reads a two-byte frame as DTX; the MLow profile must not change")
+	}
+}
+
+// Native Opus has payload type 120 only; MLow's RED type is audio only on the MLow profile.
+// Ported from whatsapp-rust: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip_control/audio_format.rs#L156-L161
+func TestAcceptsAudioPayloadType(t *testing.T) {
+	cases := []struct {
+		payloadType uint8
+		mlow, opus  bool
+	}{
+		{RtpPayloadTypeOpus, true, true},
+		{RtpPayloadTypeMlowRed, true, false},
+		{122, false, false},
+		{111, false, false},
+		{RtpPayloadTypeH264, false, false},
+	}
+	for _, tc := range cases {
+		if got := AcceptsAudioPayloadType(tc.payloadType, false); got != tc.mlow {
+			t.Errorf("PT %d on MLow = %v, want %v", tc.payloadType, got, tc.mlow)
+		}
+		if got := AcceptsAudioPayloadType(tc.payloadType, true); got != tc.opus {
+			t.Errorf("PT %d on native Opus = %v, want %v", tc.payloadType, got, tc.opus)
+		}
+	}
+}

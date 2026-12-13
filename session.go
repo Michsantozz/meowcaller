@@ -275,6 +275,16 @@ func NewMediaPipeline(callKey []byte, selfJID, peerJID string, ssrc, samplesPerP
 	}, nil
 }
 
+// setAudioMlowProfile selects the RTP send rules for the payloads ProtectAudio is handed: the
+// MLow profile, or native Opus once the call's audio moves to it. It follows the codec, not
+// the negotiated payload type, which stays 120 for both.
+func (p *MediaPipeline) setAudioMlowProfile(enabled bool) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/session.rs#L456-L459
+	p.sendMu.Lock()
+	p.stream.SetMlowProfile(enabled)
+	p.sendMu.Unlock()
+}
+
 // ProtectAudio wraps an Opus payload in an RTP WARP header, E2E-SRTP encrypts, and
 // appends the WARP MI tag.
 func (p *MediaPipeline) ProtectAudio(opusPayload []byte) ([]byte, error) {

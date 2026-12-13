@@ -1,6 +1,8 @@
 package signaling
 
 import (
+	"bytes"
+	"encoding/json"
 	"testing"
 
 	waBinary "github.com/polymorfa/hypermeow/binary"
@@ -203,5 +205,112 @@ func TestTerminateWithTargets(t *testing.T) {
 	}
 	if _, ok := getChild(t, action, "destination"); !ok {
 		t.Error("destination missing")
+	}
+}
+
+// The native Opus blobs are the captured ones with capability index 31 (byte 5, bit 0x80)
+// cleared and nothing else, and deriving them leaves the captured blobs as they were.
+// Ported from whatsapp-rust: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/stanza/call.rs#L1424-L1456
+func TestStandardOpusCapabilityClearsOnlyTheMlowBit(t *testing.T) {
+	cases := []struct {
+		name       string
+		mlow, opus []byte
+	}{
+		{"offer", CapabilityOffer, CapabilityStandardOpusOffer},
+		{"preaccept", CapabilityPreaccept, CapabilityStandardOpusPreaccept},
+	}
+	for _, tc := range cases {
+		if tc.mlow[5] != 0xbb {
+			t.Fatalf("%s: deriving the native Opus blob changed the captured one: byte 5 = %#x, want 0xbb", tc.name, tc.mlow[5])
+		}
+		if len(tc.opus) != len(tc.mlow) {
+			t.Fatalf("%s: native Opus blob is %d bytes, want %d", tc.name, len(tc.opus), len(tc.mlow))
+		}
+		for i := range tc.mlow {
+			want := tc.mlow[i]
+			if i == 5 {
+				want &^= 0x80
+			}
+			if tc.opus[i] != want {
+				t.Errorf("%s: native Opus blob byte %d = %#x, want %#x", tc.name, i, tc.opus[i], want)
+			}
+		}
+	}
+}
+
+// The callee's preaccept carries the blob for its codec and media.
+// Ported from whatsapp-rust: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip_control/signaling_plan.rs#L126-L134
+func TestPreacceptCapabilityPerCodec(t *testing.T) {
+	cases := []struct {
+		video, standardOpus bool
+		want                []byte
+	}{
+		{true, true, CapabilityStandardOpusOffer},
+		{false, true, CapabilityStandardOpusPreaccept},
+		{true, false, CapabilityOffer},
+		{false, false, CapabilityPreaccept},
+	}
+	for _, tc := range cases {
+		if got := PreacceptCapability(tc.video, tc.standardOpus); !bytes.Equal(got, tc.want) {
+			t.Errorf("PreacceptCapability(video %v, opus %v) = %x, want %x", tc.video, tc.standardOpus, got, tc.want)
+		}
+	}
+	pre := BuildPreacceptWithCapability("CID", peerJID(), creatorJID(), "abcd1234", []string{"16000"}, CapabilityStandardOpusPreaccept, false)
+	capability, ok := getChild(t, contentNodes(t, pre)[0], "capability")
+	if !ok {
+		t.Fatal("native Opus preaccept has no capability")
+	}
+	if got, _ := capability.Content.([]byte); !bytes.Equal(got, CapabilityStandardOpusPreaccept) {
+		t.Errorf("native Opus preaccept capability = %x, want %x", got, CapabilityStandardOpusPreaccept)
+	}
+}
+
+// A native Opus audio accept carries the cleared capability and its own voip_settings, which
+// say MLow is off in a form the official parser and this one both read; a video accept carries
+// no capability.
+// Ported from whatsapp-rust: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/stanza/call.rs#L2850-L2890
+func TestNativeOpusAcceptCarriesDirectionalSettings(t *testing.T) {
+	if got := StandardOpusAcceptCapability(true); got != nil {
+		t.Fatalf("a native Opus video accept carries capability %x", got)
+	}
+	accept := BuildAccept(&AcceptParams{
+		CallID: "CID", To: peerJID(), CallCreator: creatorJID(), AudioRates: []string{"16000"},
+		Metadata:     waBinary.Attrs{"peer_abtest_bucket_id_list": "125208,94276"},
+		Capability:   StandardOpusAcceptCapability(false),
+		VoipSettings: StandardOpusVoipSettings,
+	})
+	if got := childTags(t, accept); !eqTags(got, []string{"audio", "net", "encopt", "metadata", "capability", "voip_settings"}) {
+		t.Fatalf("native Opus accept tags = %v", got)
+	}
+	action := contentNodes(t, accept)[0]
+	capability, _ := getChild(t, action, "capability")
+	if got, _ := capability.Content.([]byte); !bytes.Equal(got, CapabilityStandardOpusOffer) {
+		t.Errorf("accept capability = %x, want %x", got, CapabilityStandardOpusOffer)
+	}
+	settings, _ := getChild(t, action, "voip_settings")
+	if uncompressed, _ := attrString(settings, "uncompressed"); uncompressed != "1" {
+		t.Errorf("voip_settings uncompressed = %q, want 1", uncompressed)
+	}
+	raw, _ := settings.Content.([]byte)
+	if !bytes.Equal(raw, StandardOpusVoipSettings) {
+		t.Fatalf("voip_settings content = %s, want %s", raw, StandardOpusVoipSettings)
+	}
+	var doc struct {
+		Encode struct {
+			UseMlowCodecV1 string `json:"use_mlow_codec_v1"`
+		} `json:"encode"`
+		Options struct {
+			Enable48kHzRtpClock string `json:"enable_48khz_rtp_clock"`
+		} `json:"options"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("voip_settings is not JSON: %v", err)
+	}
+	if doc.Encode.UseMlowCodecV1 != "false" || doc.Options.Enable48kHzRtpClock != "false" {
+		t.Errorf("voip_settings = %+v, want both fields \"false\"", doc)
+	}
+	parsed, err := ParseVoipSettings(raw)
+	if err != nil || parsed.UseMlowCodecV1 {
+		t.Errorf("ParseVoipSettings(accept settings) = (%+v, %v), want MLow off", parsed, err)
 	}
 }

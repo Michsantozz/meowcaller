@@ -25,6 +25,60 @@ var CapabilityVideoOffer = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xfa, 0x13}
 // CapabilityPreaccept is the capability blob for <preaccept> (ver=1).
 var CapabilityPreaccept = []byte{0x01, 0x05, 0xf7, 0x09, 0xe0, 0xbb, 0x07}
 
+// CapabilityStandardOpusOffer is CapabilityOffer without capability index 31
+// (use_mlow_codec_v1): what a callee whose call runs on native Opus announces in its audio
+// <accept> and its video <preaccept>. The peer reads the cleared index as "do not send MLow".
+// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/stanza/call.rs#L780-L787
+var CapabilityStandardOpusOffer = withoutMlowCapability(CapabilityOffer)
+
+// CapabilityStandardOpusPreaccept is CapabilityPreaccept without capability index 31, for the
+// audio <preaccept> of a callee whose call runs on native Opus.
+// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/stanza/call.rs#L780-L787
+var CapabilityStandardOpusPreaccept = withoutMlowCapability(CapabilityPreaccept)
+
+// StandardOpusVoipSettings is the <voip_settings> a callee on native Opus puts in its <accept>:
+// MLow encoding off, and Opus on payload type 120 with the 16 kHz RTP clock rather than the
+// 48 kHz one. The peer overlays these fields on its own defaults.
+// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/stanza/call.rs#L913-L926
+var StandardOpusVoipSettings = []byte(`{"encode":{"use_mlow_codec_v1":"false"},"options":{"enable_48khz_rtp_clock":"false"}}`)
+
+// StandardOpusAcceptCapability is the capability blob a callee on native Opus puts in its
+// <accept>: the offer blob with index 31 cleared for an audio call, none for a video call,
+// whose captured accept carries no capability.
+func StandardOpusAcceptCapability(video bool) []byte {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip_control/signaling_plan.rs#L181-L189
+	if video {
+		return nil
+	}
+	return CapabilityStandardOpusOffer
+}
+
+// withoutMlowCapability returns a copy of blob with capability index 31 cleared: byte 31/8 of
+// the bitmask, which starts after the two header bytes, is blob[5], and the bit is 0x80.
+func withoutMlowCapability(blob []byte) []byte {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/stanza/call.rs#L660-L665
+	out := append([]byte(nil), blob...)
+	out[5] &^= 0x80
+	return out
+}
+
+// PreacceptCapability is the capability blob a callee's <preaccept> carries: the video blob
+// for a video call, the audio one otherwise, with index 31 cleared when the call runs on native
+// Opus. The MLow choices are the ones BuildPreaccept has always sent.
+func PreacceptCapability(video, standardOpus bool) []byte {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip_control/signaling_plan.rs#L126-L134
+	switch {
+	case video && standardOpus:
+		return CapabilityStandardOpusOffer
+	case standardOpus:
+		return CapabilityStandardOpusPreaccept
+	case video:
+		return CapabilityOffer
+	default:
+		return CapabilityPreaccept
+	}
+}
+
 // EncodeLatency is the relay latency wire encoding: 0x2000000 + rttMs.
 func EncodeLatency(rttMs uint32) string {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/stanza.rs#L17-L19
@@ -126,7 +180,7 @@ type AcceptParams struct {
 }
 
 // BuildAccept builds <accept>: audio → [video] → [te priority=2] → net medium=2 → encopt →
-// [capability] → [metadata] → [rte] → [voip_settings].
+// [metadata] → [capability] → [rte] → [voip_settings].
 func BuildAccept(p *AcceptParams, log ...zerolog.Logger) waBinary.Node {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/stanza.rs#L124-L162
 	lg := pickLog(log)
@@ -151,11 +205,14 @@ func BuildAccept(p *AcceptParams, log ...zerolog.Logger) waBinary.Node {
 	}
 	children = append(children, waBinary.Node{Tag: "net", Attrs: waBinary.Attrs{"medium": "2"}})
 	children = append(children, waBinary.Node{Tag: "encopt", Attrs: waBinary.Attrs{"keygen": "2"}})
-	if p.Capability != nil {
-		children = append(children, waBinary.Node{Tag: "capability", Attrs: waBinary.Attrs{"ver": "1"}, Content: p.Capability})
-	}
+	// The metadata goes before the capability: the native Opus accept is the one that carries
+	// both.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/stanza/call.rs#L966-L981
 	if p.Metadata != nil {
 		children = append(children, waBinary.Node{Tag: "metadata", Attrs: p.Metadata})
+	}
+	if p.Capability != nil {
+		children = append(children, waBinary.Node{Tag: "capability", Attrs: waBinary.Attrs{"ver": "1"}, Content: p.Capability})
 	}
 	if p.Rte != nil {
 		children = append(children, waBinary.Node{Tag: "rte", Content: p.Rte})
@@ -176,6 +233,13 @@ func audioOpus(rate string) waBinary.Node {
 // wrapped with the random wrapper id.
 func BuildPreaccept(callID string, to, callCreator types.JID, wrapperID string, audioRates []string, video bool, log ...zerolog.Logger) waBinary.Node {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/stanza.rs#L171-L201
+	return BuildPreacceptWithCapability(callID, to, callCreator, wrapperID, audioRates, PreacceptCapability(video, false), video, log...)
+}
+
+// BuildPreacceptWithCapability is BuildPreaccept carrying the given capability blob, for a
+// callee that announces a codec choice (PreacceptCapability).
+func BuildPreacceptWithCapability(callID string, to, callCreator types.JID, wrapperID string, audioRates []string, capability []byte, video bool, log ...zerolog.Logger) waBinary.Node {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/stanza/call.rs#L1119-L1139
 	lg := pickLog(log)
 	lg.Debug().
 		Str("call_id", callID).
@@ -190,10 +254,6 @@ func BuildPreaccept(callID string, to, callCreator types.JID, wrapperID string, 
 		children = append(children, videoPreacceptNode())
 	}
 	children = append(children, waBinary.Node{Tag: "encopt", Attrs: waBinary.Attrs{"keygen": "2"}})
-	capability := CapabilityPreaccept
-	if video {
-		capability = CapabilityOffer
-	}
 	children = append(children, waBinary.Node{Tag: "capability", Attrs: waBinary.Attrs{"ver": "1"}, Content: capability})
 	return callWrap(to, &wrapperID, offerAction("preaccept", callID, callCreator, children))
 }

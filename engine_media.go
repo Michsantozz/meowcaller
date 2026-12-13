@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/purpshell/meowcaller/diag"
-	"github.com/purpshell/meowcaller/mlow"
 	"github.com/purpshell/meowcaller/relay"
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/purpshell/meowcaller/srtp"
@@ -27,7 +26,8 @@ import (
 
 // The live-relay media loop: connect+allocate to the elected relay, then run the
 // per-frame send/recv loop. Outbound pulls frames from the Call's Player (silence when
-// idle), encodes via MLow + ProtectAudio, and sends to the relay; inbound classifies
+// idle), encodes via the call's audio codec (MLow, or native Opus for a peer without MLow)
+// + ProtectAudio, and sends to the relay; inbound classifies
 // relay packets, unprotects+decodes RTP, and writes to the Call's sink.
 
 const (
@@ -420,25 +420,32 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		"participant_id": selfParticipantID,
 	})
 
-	enc := mlow.NewMlowEncoder(mlow.WithLogger(log))
 	e.mu.Lock()
 	m := e.calls[callID]
 	audioReceivers := (*participantReceiveRegistry)(nil)
 	var groupMode atomic.Bool
+	// The codec the call's audio starts on: decided on the offer for an incoming 1:1 call,
+	// MLow until the answering device's <accept> for an outgoing one, MLow for a group.
+	startCodec := AudioCodecMlow
 	if m != nil {
 		audioReceivers = m.groupReceivers
 		groupMode.Store(m.group)
+		if !m.group {
+			startCodec = m.mediaCodec
+		}
 	}
 	e.mu.Unlock()
+	callAudio, err := newCallAudioCodec(startCodec, log)
+	if err != nil {
+		return err
+	}
 	if audioReceivers == nil {
 		audioReceivers, err = newParticipantReceiveRegistry(
 			callID,
 			callKey,
 			selfLID,
 			peerLID,
-			func() participantAudioDecoder {
-				return mlow.NewMlowDecoder(mlow.WithLogger(log))
-			},
+			callAudio.newDecoder,
 			WithLogger(log),
 		)
 		if err != nil {
@@ -617,6 +624,43 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	if err = audioReceivers.attachSRTCPSender(audioRtcp); err != nil {
 		return fmt.Errorf("attach audio SRTCP sender: %w", err)
 	}
+	// The call's audio codec drives the send pipeline and the receive registry from here on.
+	// The switch hook is in place before the first frame goes out, and a codec decided while
+	// media was starting (the answering device's <accept> landing meanwhile) is applied at once,
+	// as the rekey below catches an answering device named meanwhile.
+	callAudio.bind(txPipe, audioReceivers)
+	switchCodec := func(to AudioCodec) error {
+		switched, switchErr := callAudio.switchTo(to)
+		if switchErr != nil {
+			return switchErr
+		}
+		if switched {
+			log.Info().Str("call_id", callID).Str("codec", to.String()).Msg("call audio switched codec with media running")
+			e.c.diag.Emit("meta", map[string]any{"event": "audio_codec_switched", "call_id": callID, "codec": to.String()})
+		}
+		return nil
+	}
+	e.mu.Lock()
+	wantCodec := callAudio.current()
+	if m := e.calls[callID]; m != nil {
+		m.switchAudioCodec = switchCodec
+		if !m.group {
+			wantCodec = m.mediaCodec
+		}
+	}
+	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		if m := e.calls[callID]; m != nil {
+			m.switchAudioCodec = nil
+		}
+		e.mu.Unlock()
+	}()
+	if wantCodec != callAudio.current() {
+		if err := switchCodec(wantCodec); err != nil {
+			log.Warn().Err(err).Str("call_id", callID).Str("codec", wantCodec.String()).Msg("failed to switch call audio codec")
+		}
+	}
 	// The derived E2E-SRTP keys live inside MediaPipeline; record the derivation INPUTS
 	// (callKey + participant-ID info strings) so a reference can re-derive and compare.
 	e.c.diag.Emit("srtp", map[string]any{
@@ -765,17 +809,22 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					frame = f
 				}
 			}
-			payload, err := enc.Encode(frame)
+			packet, payloadLen, generation, err := callAudio.encodeAndProtect(frame)
 			if err != nil {
 				continue
 			}
-			packet, err := txPipe.ProtectAudio(payload)
-			if err != nil {
+			// A frame encoded just before the codec switched is in the grammar the peer said it
+			// does not read: it is dropped, not sent ahead of the audio the peer can decode.
+			// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/driver.rs#L1363-L1375
+			if !callAudio.sendable(generation) {
+				e.c.diag.Emit("media_out", map[string]any{
+					"event": "dropped_after_codec_switch", "frame": txCount, "packet_len": len(packet),
+				})
 				continue
 			}
 			e.c.diag.Emit("media_out", map[string]any{
 				"frame": txCount, "frame_samples": len(frame), "pcm_rms": rmsFloat32(frame),
-				"payload_len": len(payload), "packet_len": len(packet),
+				"payload_len": payloadLen, "packet_len": len(packet),
 			})
 			if _, err := ch.Send(packet); err != nil {
 				return
@@ -1117,7 +1166,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			audio, header, ok := audioReceivers.DecodeCarriedAudio(receiver, carried.packet)
 			if !ok {
 				if inner, readable := rtp.ParseRtpHeader(carried.packet); readable &&
-					classifyMediaPayload(inner) != mediaPayloadAudio && !unknownCarriedPayloadTypes[inner.PayloadType] {
+					classifyCallMediaPayload(inner, audioReceivers.AudioCodec()) != mediaPayloadAudio && !unknownCarriedPayloadTypes[inner.PayloadType] {
 					unknownCarriedPayloadTypes[inner.PayloadType] = true
 					log.Warn().Uint8("payload_type", inner.PayloadType).Uint32("ssrc", inner.Ssrc).
 						Msg("dropping audio carried on peer video of an unknown payload type")
@@ -1405,7 +1454,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		if !vok {
 			continue
 		}
-		kind := classifyMediaPayload(vh)
+		// On native Opus, MLow's RED payload type is not audio and is dropped as unknown.
+		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip_control/audio_format.rs#L156-L161
+		kind := classifyCallMediaPayload(vh, audioReceivers.AudioCodec())
 		if kind == mediaPayloadAppData {
 			media, ok := audioReceivers.UnprotectAppData(pkt)
 			if !ok {

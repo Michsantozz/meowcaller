@@ -151,6 +151,10 @@ type participantReceiveRegistry struct {
 	installedEpoch   installedGroupRawEpoch
 	hasEpoch         bool
 	log              zerolog.Logger
+
+	// audioCodec is the codec the receivers' decoders run (switchAudioCodec); it decides which
+	// payload types are audio. The zero value is MLow.
+	audioCodec AudioCodec
 }
 
 func newParticipantReceiveRegistry(
@@ -566,6 +570,41 @@ func (r *participantReceiveRegistry) clear() {
 	r.bySRTCPSSRC = nil
 	r.sendPipes = nil
 	r.srtcpSenders = nil
+}
+
+// switchAudioCodec puts every participant on codec: each decoder is minted again from
+// newDecoder, which also mints the decoders of participants added later, and the payload types
+// the audio path accepts follow the codec. A decoder's history belongs to the codec it decoded,
+// so none is carried over.
+func (r *participantReceiveRegistry) switchAudioCodec(codec AudioCodec, newDecoder func() participantAudioDecoder) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip/engine.rs#L2893-L2898
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.audioCodec = codec
+	if newDecoder != nil {
+		r.decoderFactory = newDecoder
+	}
+	reminted := make(map[*participantAudioReceiver]struct{}, len(r.byDeviceID))
+	for _, receiver := range r.byDeviceID {
+		reminted[receiver] = struct{}{}
+	}
+	for _, receiver := range r.bySSRC {
+		reminted[receiver] = struct{}{}
+	}
+	for receiver := range reminted {
+		receiver.mu.Lock()
+		receiver.decoder = r.decoderFactory()
+		receiver.mu.Unlock()
+	}
+	r.log.Debug().Str("call_id", r.callID).Str("codec", codec.String()).Int("receivers", len(reminted)).
+		Msg("participant audio decoders switched codec")
+}
+
+// AudioCodec returns the codec the participants' decoders run.
+func (r *participantReceiveRegistry) AudioCodec() AudioCodec {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.audioCodec
 }
 
 // HasCommittedGroupUpdate reports whether one authoritative group roster has
@@ -984,6 +1023,13 @@ func (r *participantReceiveRegistry) DecodeCarriedAudio(carrier *participantAudi
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	// On native Opus, MLow's RED payload type is not audio the decoder can read.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip_control/audio_format.rs#L156-L161
+	if classifyCallMediaPayload(header, r.audioCodec) != mediaPayloadAudio {
+		r.log.Debug().Uint32("ssrc", header.Ssrc).Uint8("payload_type", header.PayloadType).
+			Msg("dropping carried audio of a payload type the call's codec does not take")
+		return decodedParticipantAudio{}, header, false
+	}
 	receiver := r.bySSRC[header.Ssrc]
 	if receiver == nil || receiver != carrier {
 		r.log.Debug().Uint32("ssrc", header.Ssrc).Msg("dropping carried audio that is not its carrier's audio stream")

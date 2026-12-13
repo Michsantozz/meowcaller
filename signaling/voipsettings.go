@@ -13,10 +13,13 @@ import (
 // blob, delivered inline on an inbound <offer> and in the <ack> of an outbound
 // offer. meowcaller reads it to choose the per-call audio codec.
 //
-// This is meowcaller-original glue: the whatsapp-rust reference does not parse
-// voip_settings to pick a codec — it steers onto RFC Opus by advertising only
-// <audio rate=8000> (see BuildAccept's audio_rates). Reading use_mlow_codec_v1 is
-// a meowcaller-specific lever, so the parser carries no // Source of truth: port.
+// This is meowcaller-original glue: the whatsapp-rust reference does not parse an
+// inbound voip_settings to pick a codec. Its <audio enc=opus rate=…> is the same for
+// MLow and native Opus and selects neither; a callee announces native Opus by clearing
+// capability index 31 (use_mlow_codec_v1) and, in its <accept>, by sending its own
+// voip_settings with use_mlow_codec_v1 false (StandardOpusVoipSettings). Reading
+// use_mlow_codec_v1 here is a meowcaller-specific lever, so the parser carries no
+// Source of truth port.
 type VoipSettings struct {
 	// UseMlowCodecV1 mirrors encode.use_mlow_codec_v1: true => Meta's 16 kHz MLow
 	// codec, false => RFC Opus. Absent => true (MLow), matching current behavior.
