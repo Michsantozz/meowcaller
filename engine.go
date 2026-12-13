@@ -103,6 +103,13 @@ type engineCall struct {
 	earlyMuteCreator types.JID
 	inboundSeen      bool
 	answered         bool
+
+	// What the peer said about MLow in its <capability> (capability.go): the offer's for an
+	// incoming 1:1 call, the answering device's for an outgoing one. Warned about once.
+	peerMlow       CapabilityBit
+	peerMlowWarned bool
+	// What each callee device of an outgoing 1:1 call stated, for an <accept> that omits it.
+	peerCapabilities []deviceCapability
 }
 
 // newEngine creates the engine for a Client.
@@ -651,7 +658,14 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 		}
 	}
 	e.applyVoipSettingsCodec(m, ev.Data, ev.CallID)
+	// The callee learns the peer's capability in the offer, before anything is fixed. Only a
+	// 1:1 offer reaches here: a group offer carries the inviting device's blob alone.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/voip_control/signaling_plan.rs#L83-L124
+	warnMlow := m.setPeerMlow(announcedCapabilityBit(ev.Data, capabilityIndexMlowV1))
 	e.mu.Unlock()
+	if warnMlow {
+		e.warnPeerWithoutMlow(ev.CallID, ev.From, "offer")
+	}
 	if isVideo {
 		e.c.log.Info().Str("call_id", ev.CallID).Msg("inbound call advertises video")
 	}
@@ -923,6 +937,9 @@ func (e *engine) onPreAccept(ev *events.CallPreAccept) {
 		if hasCapability {
 			current.invitePeerDevice = device
 		}
+		if !current.group {
+			current.notePeerCapability(ev.From, announcedCapabilityBit(ev.Data, capabilityIndexMlowV1))
+		}
 		if !ev.From.IsEmpty() && !hasCallDevice(current.preaccepted, ev.From) {
 			current.preaccepted = append(current.preaccepted, ev.From)
 		}
@@ -964,6 +981,8 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 	e.mu.Lock()
 	var rekeyPeer func(string) error
 	var siblings []types.JID
+	var warnMlow bool
+	mlowStanza := "accept"
 	answeringPeer := ev.From.String()
 	if current := e.calls[ev.CallID]; current != nil {
 		if !ev.From.IsEmpty() {
@@ -980,12 +999,28 @@ func (e *engine) onAccept(ev *events.CallAccept) {
 				current.answeredBy = ev.From
 			}
 		}
+		// The device that answered decides the codec: what its <accept> says, or what it said
+		// in its <preaccept> when the accept omits the child. A later accept from another
+		// device decides nothing.
+		// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/src/voip/direct_ingress.rs#L232-L350
+		stated := announcedCapabilityBit(ev.Data, capabilityIndexMlowV1)
+		current.notePeerCapability(ev.From, stated)
+		if current.answeredBy.IsEmpty() || sameCallDevice(current.answeredBy, ev.From) {
+			resolved := current.resolvePeerCapability(ev.From, stated)
+			if stated == CapabilityBitUnknown && resolved != CapabilityBitUnknown {
+				mlowStanza = "preaccept"
+			}
+			warnMlow = current.setPeerMlow(resolved)
+		}
 		if answeringPeer != "" && answeringPeer != current.peerLID {
 			current.peerLID = answeringPeer
 			rekeyPeer = current.rekeyPeer
 		}
 	}
 	e.mu.Unlock()
+	if warnMlow {
+		e.warnPeerWithoutMlow(ev.CallID, ev.From, mlowStanza)
+	}
 	e.dismissRingingSiblings(ev.CallID, m.creator, ev.From, siblings, terminateReasonAcceptedElsewhere)
 	e.sendCallerTransport(ev.CallID, ev.From, m.creator)
 	if rekeyPeer != nil {

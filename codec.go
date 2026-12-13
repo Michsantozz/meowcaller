@@ -4,7 +4,8 @@ import "github.com/purpshell/meowcaller/signaling"
 
 // AudioCodec identifies the wire audio codec negotiated for a call. WhatsApp 1:1
 // audio is carried in RTP payload type 120 regardless of codec; the codec itself
-// is chosen by signaling (the server's voip_settings), not the RTP payload type.
+// is chosen by signaling (the server's voip_settings and the peer's capability,
+// see negotiatedAudioCodec), not the RTP payload type.
 type AudioCodec int8
 
 const (
