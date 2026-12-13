@@ -567,6 +567,7 @@ func (e *engine) onOffer(ev *events.CallOffer) {
 		e.c.diag.Emit("meta", map[string]any{
 			"event": "stale_offer", "call_id": ev.CallID, "from": ev.From.String(), "queued_secs": queued,
 		})
+		e.reportLateCall(ev, queued)
 		return
 	}
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/33854919e64bdd4b053054ac9764d8fc63027b57/datasheets/voip-group-invite-accept.md#L28-L40

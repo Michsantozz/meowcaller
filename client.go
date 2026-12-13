@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/purpshell/meowcaller/diag"
 	"github.com/rs/zerolog"
@@ -29,6 +30,7 @@ type Client struct {
 
 	mu             sync.Mutex
 	onIncomingCall func(*Call)
+	onLateCall     func(LateCall)
 }
 
 // CallOptions controls media negotiated for an outbound call.
@@ -217,6 +219,32 @@ func (c *Client) OnIncomingCall(fn func(*Call)) {
 	c.mu.Lock()
 	c.onIncomingCall = fn
 	c.mu.Unlock()
+}
+
+// LateCall is a 1:1 call whose offer reached this client too late to ring (see
+// staleOfferQueuedSecs): the caller rang while this client was offline and gave up.
+type LateCall struct {
+	ID    string
+	From  types.JID
+	Video bool
+	// Queued is how long the offer waited on the server before it was delivered.
+	Queued time.Duration
+}
+
+// OnLateCall registers the listener fired for each call offer that arrived too late to ring,
+// so the application can record it as missed. Only the most recently registered listener is
+// used.
+func (c *Client) OnLateCall(fn func(LateCall)) {
+	c.mu.Lock()
+	c.onLateCall = fn
+	c.mu.Unlock()
+}
+
+// lateCallHandler returns the registered late-call listener, or nil.
+func (c *Client) lateCallHandler() func(LateCall) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.onLateCall
 }
 
 // incomingCallHandler returns the registered inbound-call listener, or nil.

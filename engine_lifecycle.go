@@ -259,6 +259,29 @@ func (e *engine) noteOfferAge(callNode, offer *waBinary.Node) {
 	e.mu.Unlock()
 }
 
+// reportLateCall hands a stale 1:1 offer to the application as a call it missed. A group
+// invite is left out, and so is an offer that already says how the call ended (answered or
+// declined on another device of this account): neither is a call nobody took.
+func (e *engine) reportLateCall(ev *events.CallOffer, queuedSecs int) {
+	fn := e.c.lateCallHandler()
+	if fn == nil || ev.Data == nil {
+		return
+	}
+	if _, isGroup, err := signaling.ParseGroupInviteSnapshot(ev.Data); err != nil || isGroup {
+		return
+	}
+	oag := ev.Data.AttrGetter()
+	if oag.OptionalString("is_call_ended") == "1" || oag.OptionalString("terminate_reason") != "" {
+		return
+	}
+	fn(LateCall{
+		ID:     ev.CallID,
+		From:   ev.From,
+		Video:  signaling.OfferHasVideo(ev.Data),
+		Queued: time.Duration(queuedSecs) * time.Second,
+	})
+}
+
 // takeStaleOffer reports whether the offer for callID was marked stale, and for how long
 // it was queued.
 func (e *engine) takeStaleOffer(callID string) (queuedSecs int, stale bool) {

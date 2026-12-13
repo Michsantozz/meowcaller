@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	waBinary "github.com/polymorfa/hypermeow/binary"
 	"github.com/polymorfa/hypermeow/types"
@@ -862,5 +863,43 @@ func TestMediaFailureEndsTheCallAndTellsThePeer(t *testing.T) {
 	}
 	if len(*sent) != 1 || callAction((*sent)[0]) != "terminate" {
 		t.Fatalf("sent %d call nodes, want one terminate", len(*sent))
+	}
+}
+
+func TestStaleOfferIsReportedAsALateCall(t *testing.T) {
+	from := types.NewJID("111", types.HiddenUserServer)
+	for _, tc := range []struct {
+		name   string
+		attrs  waBinary.Attrs
+		kids   []waBinary.Node
+		report bool
+		video  bool
+	}{
+		{name: "voice", report: true},
+		{name: "video", kids: []waBinary.Node{{Tag: "video"}}, report: true, video: true},
+		{name: "answered on another device", attrs: waBinary.Attrs{"terminate_reason": "accepted_elsewhere"}},
+		{name: "already ended", attrs: waBinary.Attrs{"is_call_ended": "1"}},
+	} {
+		c := &Client{}
+		c.eng = newEngine(c)
+		var got []LateCall
+		c.OnLateCall(func(l LateCall) { got = append(got, l) })
+		attrs := waBinary.Attrs{"call-id": "CID"}
+		for k, v := range tc.attrs {
+			attrs[k] = v
+		}
+		ev := &events.CallOffer{Data: &waBinary.Node{Tag: "offer", Attrs: attrs, Content: tc.kids}}
+		ev.CallID, ev.From = "CID", from
+		c.eng.reportLateCall(ev, 45)
+
+		if !tc.report {
+			if len(got) != 0 {
+				t.Fatalf("%s: reported as a late call", tc.name)
+			}
+			continue
+		}
+		if len(got) != 1 || got[0].ID != "CID" || got[0].From != from || got[0].Video != tc.video || got[0].Queued != 45*time.Second {
+			t.Fatalf("%s: late call = %+v", tc.name, got)
+		}
 	}
 }
