@@ -550,6 +550,7 @@ func (e *engine) placeCall(ctx context.Context, target string, opts CallOptions)
 	e.c.log.Info().Str("call_id", callID).Bool("video", opts.Video).Msg("offer sent; media starts when the relay endpoint arrives")
 	e.c.diag.Emit("meta", map[string]any{"event": "offer_sent", "call_id": callID, "peer_lid": peerLID.String(), "direction": "out", "video": opts.Video})
 	e.watchOfferRelay(callID, m)
+	go e.issueTCTokenAfterOffer(cli, peerLID, self)
 	return call, nil
 }
 
