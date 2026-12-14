@@ -486,3 +486,41 @@ func RtcpRequestsKeyframe(data []byte, localVideoSsrc uint32) bool {
 	}
 	return false
 }
+
+// RtcpPtRtpfb is the RFC 4585 transport-layer feedback packet type.
+const RtcpPtRtpfb uint8 = 205
+
+// RtcpNackedSequences lists the sequence numbers of mediaSsrc the generic NACKs
+// (RFC 4585 section 6.2.1) in a compound RTCP packet ask for: each FCI row names one
+// packet and, in its bitmask, the sixteen after it.
+//
+// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/358e0ad3/wacore/src/voip/engine.rs (nacked_video_sequences)
+func RtcpNackedSequences(data []byte, mediaSsrc uint32) []uint16 {
+	var sequences []uint16
+	for offset := 0; offset+4 <= len(data); {
+		if (data[offset]>>6)&0x03 != 2 {
+			return sequences
+		}
+		packetLen := (int(binary.BigEndian.Uint16(data[offset+2:offset+4])) + 1) * 4
+		if packetLen < 8 || offset+packetLen > len(data) {
+			return sequences
+		}
+		packet := data[offset : offset+packetLen]
+		offset += packetLen
+		if packet[1] != RtcpPtRtpfb || packet[0]&0x1f != 1 || len(packet) < 12 ||
+			binary.BigEndian.Uint32(packet[8:12]) != mediaSsrc {
+			continue
+		}
+		for fci := packet[12:]; len(fci) >= 4; fci = fci[4:] {
+			first := binary.BigEndian.Uint16(fci[0:2])
+			following := binary.BigEndian.Uint16(fci[2:4])
+			sequences = append(sequences, first)
+			for bit := uint16(0); bit < 16; bit++ {
+				if following&(1<<bit) != 0 {
+					sequences = append(sequences, first+bit+1)
+				}
+			}
+		}
+	}
+	return sequences
+}

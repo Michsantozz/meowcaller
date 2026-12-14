@@ -1024,7 +1024,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	vsender := &videoSender{
 		pipe: txVideoPipe, stream: rtp.NewVideoRtpStream(videoSelfSsrc, defaultVideoRtpStepSamples),
 		ch: ch, ssrc: videoSelfSsrc, callID: callID, keyframeRequired: true,
-		log: log, diag: e.c.diag, epoch: time.Now(),
+		log: log, diag: e.c.diag, epoch: time.Now(), inGroup: groupMode.Load,
 	}
 	// An iPhone never asks for a retransmission: without FEC any lost packet freezes its picture
 	// until the next keyframe.
@@ -1516,6 +1516,10 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				vsender.peerRequestedKeyframe()
 				log.Debug().Uint32("video_ssrc", videoSelfSsrc).Msg("peer requested a video keyframe")
 			}
+			if nacked := rtp.RtcpNackedSequences(plain, videoSelfSsrc); len(nacked) > 0 {
+				// Off the read loop: a retransmission is paced and may wait behind a keyframe's tail.
+				go vsender.resend(nacked)
+			}
 			if reportSsrc, ntpSeconds, ntpFraction, ok := rtp.ParseSenderReportTiming(plain); ok {
 				nowMs := uint64(time.Now().UnixMilli())
 				audioReception.ObserveSenderReport(reportSsrc, ntpSeconds, ntpFraction, nowMs)
@@ -1920,8 +1924,14 @@ type videoSender struct {
 	paceMu sync.Mutex
 	pacer  videoPacer
 	epoch  time.Time
-	log    zerolog.Logger
-	diag   *diag.Recorder
+	// sent is what the peer's NACKs are answered from; inGroup reports a group call, which
+	// answers none. nacked and resent count the packets asked for and sent again.
+	sent    sentVideoHistory
+	inGroup func() bool
+	nacked  uint64
+	resent  uint64
+	log     zerolog.Logger
+	diag    *diag.Recorder
 }
 
 // videoFECStream is our video's FEC stream: an SSRC, sequence numbers and rollover counter of
@@ -2165,6 +2175,7 @@ func (vs *videoSender) disable() {
 	vs.active = false
 	vs.sendGated = false
 	vs.keyframeRequired = true
+	vs.sent.reset()
 	if vs.fec != nil {
 		vs.fec.sender.Reset()
 	}
@@ -2284,6 +2295,9 @@ func (vs *videoSender) sendPaced(au []byte, duration time.Duration) (askIDR bool
 	}
 	vs.mu.Lock()
 	defer vs.mu.Unlock()
+	for _, pkt := range packets[:sent] {
+		vs.recordSentLocked(pkt)
+	}
 	frame := vs.frame
 	if sent > 0 {
 		vs.frame++

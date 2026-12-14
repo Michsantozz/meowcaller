@@ -7,6 +7,16 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### meowcaller — our video answers the peer's NACKs
+- A 1:1 call keeps its latest 512 protected video packets (`sentVideoHistory`) and sends again,
+  paced, the ones a generic NACK (RTPFB fmt 1) names, at most twice each. The packet goes out
+  byte for byte as first sent. Repair packets and group calls are not kept. Ported from
+  whatsapp-rust 358e0ad3 (`SentVideoHistory`, `nacked_video_sequences`).
+- `rtp.RtcpNackedSequences` parses the NACK rows and bitmasks.
+- Unit tests only: an iPhone never NACKs and our own receiver sends none, so the engine-to-engine
+  rig cannot exercise it. The sender logs "peer asked for lost video packets again, first
+  retransmission" the first time a real peer does.
+
 ### meowcaller — an inbound call answers on a relay the caller announced
 - `getMediaRelayEndpoint(rd, inbound=true)` now first takes the offer endpoint that matches
   a relay the caller announced in `<relaylatency>` (kept per call in `relayData.callerRelays`,
