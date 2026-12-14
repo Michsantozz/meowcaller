@@ -3,8 +3,9 @@ package meowcaller
 import (
 	"context"
 	"errors"
-	"slices"
+	"net"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -586,6 +587,249 @@ func TestFinishCallClosesAttachedAudioDevices(t *testing.T) {
 	}
 }
 
+func TestSetMutedAnnouncesMuteState(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	if err := call.SetMuted(true); err != nil {
+		t.Fatalf("SetMuted: %v", err)
+	}
+	if !call.IsMuted() {
+		t.Fatal("call not marked muted")
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want 1", len(sent))
+	}
+	action := sent[0].GetChildren()[0]
+	if action.Tag != "mute_v2" || action.AttrGetter().String("mute-state") != "1" {
+		t.Fatalf("sent %v, want mute_v2 mute-state=1", action)
+	}
+	if to := sent[0].AttrGetter().JID("to"); to != peerJID() {
+		t.Fatalf("mute_v2 to %v, want %v", to, peerJID())
+	}
+}
+
+func TestOutgoingCallAnnouncesInitialMuteStateOnce(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	eng.markMediaFlowing(call.ID(), call)
+	if len(sent) != 0 {
+		t.Fatalf("announced mute state before the peer preaccepted: %d stanzas", len(sent))
+	}
+	eng.calls[call.ID()].peerPreaccepted = true
+	eng.announceInitialMuteState(call.ID(), call)
+	eng.markMediaFlowing(call.ID(), call)
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want exactly one initial mute_v2", len(sent))
+	}
+	if state := sent[0].GetChildren()[0].AttrGetter().String("mute-state"); state != "0" {
+		t.Fatalf("initial mute-state %q, want 0", state)
+	}
+}
+
+func TestIncomingCallDoesNotAnnounceInitialMuteState(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	eng.calls[call.ID()].direction = CallDirectionIncoming
+	eng.calls[call.ID()].peerPreaccepted = true
+	eng.calls[call.ID()].mediaFlowing = true
+	eng.sendCallNode = func(context.Context, waBinary.Node) error {
+		t.Fatal("incoming call announced an initial mute state")
+		return nil
+	}
+	eng.announceInitialMuteState(call.ID(), call)
+}
+
+// TestSetMutedDuringInitialAnnouncementLandsLast mutes while the initial
+// mute_v2 is still being sent. The peer must see the muted state last, so the
+// unmuted initial announcement cannot overtake it.
+func TestSetMutedDuringInitialAnnouncementLandsLast(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	m := eng.calls[call.ID()]
+	m.peerPreaccepted, m.mediaFlowing = true, true
+	var mu sync.Mutex
+	var calls int
+	var states []string
+	sending := make(chan struct{})
+	release := make(chan struct{})
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		mu.Lock()
+		calls++
+		firstCall := calls == 1
+		mu.Unlock()
+		if firstCall {
+			close(sending)
+			<-release
+		}
+		mu.Lock()
+		states = append(states, node.GetChildren()[0].AttrGetter().String("mute-state"))
+		mu.Unlock()
+		return nil
+	}
+	announced := make(chan struct{})
+	go func() {
+		eng.announceInitialMuteState(call.ID(), call)
+		close(announced)
+	}()
+	<-sending
+	muted := make(chan error, 1)
+	go func() { muted <- call.SetMuted(true) }()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	<-announced
+	if err := <-muted; err != nil {
+		t.Fatalf("SetMuted: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(states) != 2 || states[1] != "1" {
+		t.Fatalf("mute states on the wire = %v, want the muted state last", states)
+	}
+}
+
+func testEngineWithIncomingCall() (*engine, *Call) {
+	eng, call := testEngineWithOutgoingCall()
+	m := eng.calls[call.ID()]
+	m.direction = CallDirectionIncoming
+	m.localVideo, m.remoteVideo = false, false
+	call.phase = CallPhaseRinging
+	return eng, call
+}
+
+// TestAnswerSendsAcceptAtOnce answers a 1:1 call whose caller never sent a
+// mute_v2. The accept must go out from Answer itself.
+func TestAnswerSendsAcceptAtOnce(t *testing.T) {
+	eng, call := testEngineWithIncomingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want one accept", len(sent))
+	}
+	accept := sent[0].GetChildren()[0]
+	if accept.Tag != "accept" {
+		t.Fatalf("sent <%s>, want <accept>", accept.Tag)
+	}
+	if to := sent[0].AttrGetter().JID("to"); to != peerJID() {
+		t.Fatalf("accept to %v, want %v", to, peerJID())
+	}
+	if creator := accept.AttrGetter().JID("call-creator"); creator != creatorJID() {
+		t.Fatalf("accept call-creator %v, want %v", creator, creatorJID())
+	}
+	if call.State() != CallPhaseConnecting {
+		t.Fatalf("phase = %d, want connecting", call.State())
+	}
+}
+
+// TestInboundMuteV2OnlyReportsMuteState checks that a caller's mute_v2 after
+// Answer reaches OnMuteState and sends nothing, in particular no second accept.
+func TestInboundMuteV2OnlyReportsMuteState(t *testing.T) {
+	eng, call := testEngineWithIncomingCall()
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	var states []bool
+	call.OnMuteState(func(muted bool) { states = append(states, muted) })
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	for _, state := range []string{"0", "1"} {
+		eng.onCallRaw(&waBinary.Node{
+			Tag:   "call",
+			Attrs: waBinary.Attrs{"from": peerJID(), "id": "N" + state},
+			Content: []waBinary.Node{{Tag: "mute_v2", Attrs: waBinary.Attrs{
+				"call-id": call.ID(), "call-creator": creatorJID(), "mute-state": state,
+			}}},
+		})
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sent %d stanzas, want only the accept from Answer", len(sent))
+	}
+	if len(states) != 2 || states[0] || !states[1] {
+		t.Fatalf("mute states = %v, want [false true]", states)
+	}
+}
+
+func TestMediaLossEndsTheCallAndTerminatesThePeer(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	eng.c.mediaPacketConn = func(*net.UDPAddr) (net.PacketConn, error) {
+		return nil, errors.New("relay unreachable")
+	}
+	sent := make(chan waBinary.Node, 4)
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent <- node
+		return nil
+	}
+	ended := make(chan string, 1)
+	call.OnEnd(func(reason string) { ended <- reason })
+	m := eng.calls["CID"]
+	m.callKey = iota32()
+	m.selfLID = "111111111111111:0@lid"
+	m.peerLID = "222222222222222:0@lid"
+	m.relay = &relayData{
+		relayKeyASCII: []byte("key"),
+		relayTokens:   [][]byte{[]byte("token")},
+		endpoints: []relayEndpoint{{
+			relayName: "test", authTokenID: 1,
+			addresses: []relayAddress{{ipv4: "127.0.0.1", port: 3478}},
+		}},
+	}
+
+	eng.maybeStartMedia("CID")
+
+	select {
+	case node := <-sent:
+		if len(node.GetChildren()) == 0 || node.GetChildren()[0].Tag != "terminate" {
+			t.Fatalf("sent %q after media loss, want a terminate", node.Tag)
+		}
+		if node.Attrs["to"] != peerJID() {
+			t.Fatalf("terminate addressed to %v, want the peer", node.Attrs["to"])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no terminate after the media loop failed")
+	}
+	select {
+	case reason := <-ended:
+		if reason != "media_lost" {
+			t.Fatalf("end reason = %q, want media_lost", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("call did not end after media loss")
+	}
+}
+
+func TestLocalHangupDoesNotSendAMediaLossTerminate(t *testing.T) {
+	eng, call := testEngineWithOutgoingCall()
+	var terminates int
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		if len(node.GetChildren()) > 0 && node.GetChildren()[0].Tag == "terminate" {
+			terminates++
+		}
+		return nil
+	}
+	owner := eng.calls["CID"]
+	if err := eng.hangup(call); err != nil {
+		t.Fatalf("hangup: %v", err)
+	}
+	eng.terminateAfterMediaLoss("CID", owner)
+	if terminates != 1 {
+		t.Fatalf("sent %d terminates, want only the hangup's", terminates)
+	}
+}
+
 func TestTerminateFromADeviceThatDidNotAnswerIsNotTheCallEnding(t *testing.T) {
 	eng, _ := testEngineWithOutgoingCall()
 	phone := types.JID{User: "222222222222222", Server: types.HiddenUserServer}
@@ -613,76 +857,80 @@ func TestTerminateFromADeviceThatDidNotAnswerIsNotTheCallEnding(t *testing.T) {
 	}
 }
 
-func TestOutgoingAcceptDismissesThePeersOtherRingingDevices(t *testing.T) {
-	eng, _ := testEngineWithOutgoingCall()
+func TestRejectFromADeviceThatDidNotAnswerIsIgnored(t *testing.T) {
 	phone := types.JID{User: "222222222222222", Server: types.HiddenUserServer}
 	companion := types.JID{User: "222222222222222", Server: types.HiddenUserServer, Device: 80}
-	eng.calls["CID"].ringDevices = []types.JID{phone, companion}
-	var sent []waBinary.Node
-	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
-		sent = append(sent, node)
-		return nil
-	}
-	accept := &events.CallAccept{
+	eng, call, _ := outgoingCallRinging(phone, companion)
+	eng.onAccept(&events.CallAccept{
 		BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: phone},
 		Data:          &waBinary.Node{Tag: "accept"},
-	}
+	})
 
-	eng.onAccept(accept)
-	eng.onAccept(accept)
+	eng.onReject(rejectFrom(companion, ""))
 
-	// The caller's <transport> to the device that answered goes out too.
-	sent = slices.DeleteFunc(sent, func(node waBinary.Node) bool { return callAction(node) != "terminate" })
-	if len(sent) != 1 {
-		t.Fatalf("sent %d call nodes, want one terminate to the device that did not answer", len(sent))
-	}
-	if to, _ := sent[0].Attrs["to"].(types.JID); to != companion {
-		t.Fatalf("terminate to = %v, want %v", sent[0].Attrs["to"], companion)
-	}
-	if id, _ := sent[0].Attrs["id"].(string); id == "" {
-		t.Fatal("terminate has no stanza id")
-	}
-	children, _ := sent[0].Content.([]waBinary.Node)
-	if len(children) != 1 || children[0].Tag != "terminate" {
-		t.Fatalf("call content = %v, want one terminate", sent[0].Content)
-	}
-	term := children[0]
-	if term.Attrs["reason"] != "accepted_elsewhere" || term.Attrs["call-id"] != "CID" || term.Attrs["call-creator"] != creatorJID() {
-		t.Fatalf("terminate attrs = %v", term.Attrs)
-	}
-	if content, _ := term.Content.([]waBinary.Node); len(content) != 0 {
-		t.Fatalf("terminate content = %v, want none: one stanza per device, no destination block", term.Content)
+	if call.State() == CallPhaseEnded {
+		t.Fatal("a reject from a device that did not answer ended an answered call")
 	}
 }
 
-// callAction names the action a sent <call> stanza carries.
-func callAction(node waBinary.Node) string {
-	children, _ := node.Content.([]waBinary.Node)
-	if len(children) != 1 {
-		return ""
+func TestBusyDeviceLeavesTheOthersRinging(t *testing.T) {
+	phone := types.JID{User: "222222222222222", Server: types.HiddenUserServer}
+	companion := types.JID{User: "222222222222222", Server: types.HiddenUserServer, Device: 80}
+	eng, call, sent := outgoingCallRinging(phone, companion)
+	eng.onPreAccept(&events.CallPreAccept{
+		BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: phone},
+		Data:          &waBinary.Node{Tag: "preaccept"},
+	})
+
+	eng.onReject(rejectFrom(companion, "busy"))
+
+	if call.State() == CallPhaseEnded {
+		t.Fatal("a busy companion ended a call still ringing on the phone")
 	}
-	return children[0].Tag
+	if len(*sent) != 0 {
+		t.Fatalf("sent %d call nodes, want none: the phone goes on ringing", len(*sent))
+	}
+
+	// The phone answers: the rung set still holds the busy companion, which is dismissed with
+	// the rest, as whatsapp-rust keeps a busy device in it.
+	eng.onAccept(&events.CallAccept{
+		BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: phone},
+		Data:          &waBinary.Node{Tag: "accept"},
+	})
+	terminates := terminateNodes(*sent)
+	if len(terminates) != 1 {
+		t.Fatalf("sent %d terminates after the phone answered, want one to the companion", len(terminates))
+	}
+	if to, _ := terminates[0].Attrs["to"].(types.JID); to != companion {
+		t.Fatalf("terminate to = %v, want %v", terminates[0].Attrs["to"], companion)
+	}
 }
 
-func outgoingCallRinging(devices ...types.JID) (*engine, *Call, *[]waBinary.Node) {
-	eng, call := testEngineWithOutgoingCall()
-	eng.calls["CID"].ringDevices = devices
-	sent := &[]waBinary.Node{}
-	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
-		*sent = append(*sent, node)
-		return nil
-	}
-	return eng, call, sent
-}
+func TestBusyOnEveryRingingDeviceEndsTheCallAsBusy(t *testing.T) {
+	phone := types.JID{User: "222222222222222", Server: types.HiddenUserServer}
+	offline := types.JID{User: "222222222222222", Server: types.HiddenUserServer, Device: 80}
+	eng, call, sent := outgoingCallRinging(phone, offline)
+	var reason string
+	call.OnEnd(func(r string) { reason = r })
+	eng.onPreAccept(&events.CallPreAccept{
+		BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: phone},
+		Data:          &waBinary.Node{Tag: "preaccept"},
+	})
 
-func rejectFrom(device types.JID, reason string) *events.CallReject {
-	attrs := waBinary.Attrs{"call-id": "CID"}
-	if reason != "" {
-		attrs["reason"] = reason
+	eng.onReject(rejectFrom(phone, "busy"))
+
+	if call.State() != CallPhaseEnded || reason != EndReasonBusy {
+		t.Fatalf("end state = (%d, %q), want (Ended, busy)", call.State(), reason)
 	}
-	return &events.CallReject{
-		BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: device},
-		Data:          &waBinary.Node{Tag: "reject", Attrs: attrs},
+	// Every device the offer rang is told the call is over, the one that never started
+	// ringing included.
+	if len(*sent) != 2 {
+		t.Fatalf("sent %d call nodes, want one terminate per rung device", len(*sent))
+	}
+	for i, want := range []types.JID{phone, offline} {
+		if to, _ := (*sent)[i].Attrs["to"].(types.JID); to != want || callAction((*sent)[i]) != "terminate" {
+			t.Fatalf("node %d = %s to %v, want terminate to %v", i, callAction((*sent)[i]), (*sent)[i].Attrs["to"], want)
+		}
 	}
 }
 
@@ -728,124 +976,6 @@ func TestHangupAfterAnswerTerminatesOnlyTheAnsweringDevice(t *testing.T) {
 	}
 	if to, _ := (*sent)[0].Attrs["to"].(types.JID); to != companion {
 		t.Fatalf("terminate to = %v, want the device that answered %v", (*sent)[0].Attrs["to"], companion)
-	}
-}
-
-func TestBusyDeviceLeavesTheOthersRinging(t *testing.T) {
-	phone := types.JID{User: "222222222222222", Server: types.HiddenUserServer}
-	companion := types.JID{User: "222222222222222", Server: types.HiddenUserServer, Device: 80}
-	eng, call, sent := outgoingCallRinging(phone, companion)
-	eng.onPreAccept(&events.CallPreAccept{
-		BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: phone},
-		Data:          &waBinary.Node{Tag: "preaccept"},
-	})
-
-	eng.onReject(rejectFrom(companion, "busy"))
-
-	if call.State() == CallPhaseEnded {
-		t.Fatal("a busy companion ended a call still ringing on the phone")
-	}
-	if len(*sent) != 0 {
-		t.Fatalf("sent %d call nodes, want none: the phone goes on ringing", len(*sent))
-	}
-
-	// The phone answers: the busy companion is not ringing, so it gets no dismissal.
-	eng.onAccept(&events.CallAccept{
-		BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: phone},
-		Data:          &waBinary.Node{Tag: "accept"},
-	})
-	for _, node := range *sent {
-		if callAction(node) == "terminate" {
-			t.Fatalf("terminate to %v after the phone answered, want none", node.Attrs["to"])
-		}
-	}
-}
-
-func TestBusyOnEveryRingingDeviceEndsTheCallAsBusy(t *testing.T) {
-	phone := types.JID{User: "222222222222222", Server: types.HiddenUserServer}
-	offline := types.JID{User: "222222222222222", Server: types.HiddenUserServer, Device: 80}
-	eng, call, sent := outgoingCallRinging(phone, offline)
-	var reason string
-	call.OnEnd(func(r string) { reason = r })
-	eng.onPreAccept(&events.CallPreAccept{
-		BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: phone},
-		Data:          &waBinary.Node{Tag: "preaccept"},
-	})
-
-	eng.onReject(rejectFrom(phone, "busy"))
-
-	if call.State() != CallPhaseEnded || reason != EndReasonBusy {
-		t.Fatalf("end state = (%d, %q), want (Ended, busy)", call.State(), reason)
-	}
-	// The device that never started ringing is told the call is over.
-	if len(*sent) != 1 || callAction((*sent)[0]) != "terminate" {
-		t.Fatalf("sent %d call nodes, want one terminate", len(*sent))
-	}
-	if to, _ := (*sent)[0].Attrs["to"].(types.JID); to != offline {
-		t.Fatalf("terminate to = %v, want %v", (*sent)[0].Attrs["to"], offline)
-	}
-}
-
-func TestDeclineDismissesThePeersOtherDevicesAsRejectedElsewhere(t *testing.T) {
-	phone := types.JID{User: "222222222222222", Server: types.HiddenUserServer}
-	companion := types.JID{User: "222222222222222", Server: types.HiddenUserServer, Device: 80}
-	eng, call, sent := outgoingCallRinging(phone, companion)
-	var reason string
-	call.OnEnd(func(r string) { reason = r })
-
-	eng.onReject(rejectFrom(phone, ""))
-
-	if call.State() != CallPhaseEnded || reason != "rejected" {
-		t.Fatalf("end state = (%d, %q), want (Ended, rejected)", call.State(), reason)
-	}
-	if len(*sent) != 1 {
-		t.Fatalf("sent %d call nodes, want one terminate to the device that did not decline", len(*sent))
-	}
-	if to, _ := (*sent)[0].Attrs["to"].(types.JID); to != companion {
-		t.Fatalf("terminate to = %v, want %v", (*sent)[0].Attrs["to"], companion)
-	}
-	children, _ := (*sent)[0].Content.([]waBinary.Node)
-	if children[0].Attrs["reason"] != "rejected_elsewhere" {
-		t.Fatalf("terminate reason = %v, want rejected_elsewhere", children[0].Attrs["reason"])
-	}
-}
-
-func TestRejectFromADeviceThatDidNotAnswerIsIgnored(t *testing.T) {
-	phone := types.JID{User: "222222222222222", Server: types.HiddenUserServer}
-	companion := types.JID{User: "222222222222222", Server: types.HiddenUserServer, Device: 80}
-	eng, call, _ := outgoingCallRinging(phone, companion)
-	eng.onAccept(&events.CallAccept{
-		BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: phone},
-		Data:          &waBinary.Node{Tag: "accept"},
-	})
-
-	eng.onReject(rejectFrom(companion, ""))
-
-	if call.State() == CallPhaseEnded {
-		t.Fatal("a reject from a device that did not answer ended an answered call")
-	}
-}
-
-func TestStaleOfferFromTheOfflineQueueDoesNotRing(t *testing.T) {
-	for _, tc := range []struct {
-		queued string
-		stale  bool
-	}{{"3", false}, {"29", false}, {"30", true}, {"45", true}, {"", false}} {
-		c := &Client{}
-		c.eng = newEngine(c)
-		offer := waBinary.Node{Tag: "offer", Attrs: waBinary.Attrs{"call-id": "CID"}}
-		attrs := waBinary.Attrs{"offline": "1"}
-		if tc.queued != "" {
-			attrs["e"] = tc.queued
-		}
-		c.eng.onCallRaw(&waBinary.Node{Tag: "call", Attrs: attrs, Content: []waBinary.Node{offer}})
-
-		if _, stale := c.eng.takeStaleOffer("CID"); stale != tc.stale {
-			t.Fatalf("offer queued %q s: stale = %v, want %v", tc.queued, stale, tc.stale)
-		}
-		if _, again := c.eng.takeStaleOffer("CID"); again {
-			t.Fatalf("offer queued %q s: the stale mark was not consumed", tc.queued)
-		}
 	}
 }
 
@@ -901,5 +1031,80 @@ func TestStaleOfferIsReportedAsALateCall(t *testing.T) {
 		if len(got) != 1 || got[0].ID != "CID" || got[0].From != from || got[0].Video != tc.video || got[0].Queued != 45*time.Second {
 			t.Fatalf("%s: late call = %+v", tc.name, got)
 		}
+	}
+}
+
+func outgoingCallRinging(devices ...types.JID) (*engine, *Call, *[]waBinary.Node) {
+	eng, call := testEngineWithOutgoingCall()
+	eng.calls["CID"].rungDevices = devices
+	sent := &[]waBinary.Node{}
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		*sent = append(*sent, node)
+		return nil
+	}
+	return eng, call, sent
+}
+
+// callAction names the action a sent <call> stanza carries.
+func callAction(node waBinary.Node) string {
+	children, _ := node.Content.([]waBinary.Node)
+	if len(children) != 1 {
+		return ""
+	}
+	return children[0].Tag
+}
+
+func rejectFrom(device types.JID, reason string) *events.CallReject {
+	attrs := waBinary.Attrs{"call-id": "CID"}
+	if reason != "" {
+		attrs["reason"] = reason
+	}
+	return &events.CallReject{
+		BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: device},
+		Data:          &waBinary.Node{Tag: "reject", Attrs: attrs},
+	}
+}
+
+func TestCalleeTimeoutStopsItsOtherDevicesRinging(t *testing.T) {
+	phone := types.JID{User: "222222222222222", Server: types.HiddenUserServer}
+	companion := types.JID{User: "222222222222222", Server: types.HiddenUserServer, Device: 51}
+	eng, call, sent := outgoingCallRinging(phone, companion)
+	var reason string
+	call.OnEnd(func(r string) { reason = r })
+
+	eng.onPeerTerminate(&events.CallTerminate{
+		BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: phone},
+		Reason:        "timeout",
+	})
+
+	if call.State() != CallPhaseEnded || reason != "timeout" {
+		t.Fatalf("end state = (%d, %q), want (Ended, timeout)", call.State(), reason)
+	}
+	if len(*sent) != 1 {
+		t.Fatalf("sent %d call nodes, want one terminate to the device still ringing", len(*sent))
+	}
+	node := (*sent)[0]
+	if to, _ := node.Attrs["to"].(types.JID); to != companion || callAction(node) != "terminate" {
+		t.Fatalf("node = %s to %v, want terminate to %v", callAction(node), node.Attrs["to"], companion)
+	}
+	if children, _ := node.Content.([]waBinary.Node); children[0].Attrs["reason"] != "timeout" {
+		t.Fatalf("terminate reason = %v, want timeout", children[0].Attrs["reason"])
+	}
+}
+
+func TestTerminateAfterAnswerDismissesNobody(t *testing.T) {
+	phone := types.JID{User: "222222222222222", Server: types.HiddenUserServer}
+	companion := types.JID{User: "222222222222222", Server: types.HiddenUserServer, Device: 51}
+	eng, call, sent := outgoingCallRinging(phone, companion)
+	eng.calls["CID"].answeredBy = phone
+	eng.calls["CID"].rungDevices = nil
+
+	eng.onPeerTerminate(&events.CallTerminate{BasicCallMeta: types.BasicCallMeta{CallID: "CID", From: phone}})
+
+	if call.State() != CallPhaseEnded {
+		t.Fatalf("state = %d, want Ended", call.State())
+	}
+	if len(*sent) != 0 {
+		t.Fatalf("sent %d call nodes after the answering device hung up, want none", len(*sent))
 	}
 }

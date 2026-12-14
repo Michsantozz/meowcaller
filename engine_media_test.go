@@ -224,6 +224,108 @@ func TestMediaSrtcpReceiverRekeysForAnsweringDevice(t *testing.T) {
 	}
 }
 
+func TestPeerKeyframeRequestAsksForIDRWithoutGatingDeltas(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	asked := 0
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500),
+		active: true, keyframeRequired: true, requestIDR: func() { asked++ },
+	}
+	idr := []byte{0, 0, 0, 1, 0x65, 1, 2, 3}
+	delta := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
+	if packets := sender.protectAccessUnit(idr, 50*time.Millisecond); len(packets) == 0 {
+		t.Fatal("first IDR was not sent")
+	}
+
+	sender.peerRequestedKeyframe()
+	if asked != 1 {
+		t.Fatalf("source asked for %d IDRs, want 1", asked)
+	}
+	if packets := sender.protectAccessUnit(delta, 50*time.Millisecond); len(packets) == 0 {
+		t.Fatal("a peer PLI held back the delta that follows it")
+	}
+}
+
+type fakeVideoChannel struct {
+	buffered uint64
+	sent     int
+}
+
+func (c *fakeVideoChannel) Send(packet []byte) (int, error) {
+	c.sent++
+	return len(packet), nil
+}
+
+func (c *fakeVideoChannel) BufferedAmount() uint64 { return c.buffered }
+
+func TestVideoSenderDropsWholeAccessUnitsWhileTheRelayIsCongested(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	ch := &fakeVideoChannel{}
+	asked := 0
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500), ch: ch,
+		active: true, keyframeRequired: true, requestIDR: func() { asked++ },
+	}
+	idr := []byte{0, 0, 0, 1, 0x65, 1, 2, 3}
+	delta := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
+	sender.send(idr, 50*time.Millisecond)
+	sender.send(delta, 50*time.Millisecond)
+	if ch.sent != 2 || asked != 0 {
+		t.Fatalf("uncongested: sent %d packets, asked %d IDRs; want 2 and 0", ch.sent, asked)
+	}
+
+	ch.buffered = videoCongestionBufferedBytes + 1
+	sender.send(delta, 50*time.Millisecond)
+	sender.send(delta, 50*time.Millisecond)
+	if ch.sent != 2 {
+		t.Fatalf("congested channel was handed %d more packets", ch.sent-2)
+	}
+	if asked != 1 {
+		t.Fatalf("congestion asked for %d IDRs, want 1", asked)
+	}
+	sender.send(idr, 50*time.Millisecond)
+	if ch.sent != 2 || asked != 2 {
+		t.Fatalf("an IDR dropped to congestion: sent %d, asked %d; want 2 and 2", ch.sent, asked)
+	}
+
+	ch.buffered = 0
+	sender.send(delta, 50*time.Millisecond)
+	if ch.sent != 2 {
+		t.Fatal("a delta went out after a congestion drop, before an IDR")
+	}
+	sender.send(idr, 50*time.Millisecond)
+	sender.send(delta, 50*time.Millisecond)
+	if ch.sent != 4 {
+		t.Fatalf("after the recovery IDR sent %d packets, want 4", ch.sent)
+	}
+}
+
+func TestVideoSenderWaitsForAnIDRAfterARelayReconnect(t *testing.T) {
+	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	asked := 0
+	sender := &videoSender{
+		pipe: pipe, stream: rtp.NewVideoRtpStream(0x55667788, 4500),
+		active: true, requestIDR: func() { asked++ },
+	}
+	delta := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
+	sender.relayReconnected()
+	if asked != 1 {
+		t.Fatalf("source asked for %d IDRs after a reconnect, want 1", asked)
+	}
+	if packets := sender.protectAccessUnit(delta, 50*time.Millisecond); len(packets) != 0 {
+		t.Fatal("a delta went to the new relay before an IDR")
+	}
+}
+
 func TestVideoSenderFollowsItsVideoWithFECOnItsOwnStream(t *testing.T) {
 	pipe, err := NewMediaPipeline(iota32(), "111111111111111:0@lid", "222222222222222:0@lid", 0x55667788, FrameSamples)
 	if err != nil {
@@ -264,41 +366,5 @@ func TestVideoSenderFollowsItsVideoWithFECOnItsOwnStream(t *testing.T) {
 	}
 	if video < 16 || repair == 0 || repair*2 > video {
 		t.Fatalf("%d video packets and %d repair packets", video, repair)
-	}
-}
-
-func TestVideoWaitsWhileTheRelayChannelIsBackedUp(t *testing.T) {
-	backlog := uint64(videoCongestionBytes + 1)
-	vs := &videoSender{active: true, backlog: func() uint64 { return backlog }}
-
-	if drop, ask := vs.shedForCongestion(); !drop || ask {
-		t.Fatalf("backed up: (drop, ask) = (%v, %v), want (true, false)", drop, ask)
-	}
-	if !vs.keyframeRequired {
-		t.Fatal("video dropped for congestion does not wait for a keyframe")
-	}
-	if drop, ask := vs.shedForCongestion(); !drop || ask {
-		t.Fatalf("still backed up: (drop, ask) = (%v, %v), want (true, false)", drop, ask)
-	}
-
-	// Drained: the next unit asks the encoder for a keyframe, once.
-	backlog = videoCongestionBytes
-	if drop, ask := vs.shedForCongestion(); drop || !ask {
-		t.Fatalf("drained: (drop, ask) = (%v, %v), want (false, true)", drop, ask)
-	}
-	if drop, ask := vs.shedForCongestion(); drop || ask {
-		t.Fatalf("clear: (drop, ask) = (%v, %v), want (false, false)", drop, ask)
-	}
-}
-
-func TestVideoThatIsOffIsNotShed(t *testing.T) {
-	for _, vs := range []*videoSender{
-		{backlog: func() uint64 { return videoCongestionBytes + 1 }},
-		{active: true, sendGated: true, backlog: func() uint64 { return videoCongestionBytes + 1 }},
-		{active: true},
-	} {
-		if drop, ask := vs.shedForCongestion(); drop || ask {
-			t.Fatalf("(drop, ask) = (%v, %v), want (false, false)", drop, ask)
-		}
 	}
 }

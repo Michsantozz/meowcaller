@@ -31,7 +31,7 @@ func (e *engine) sendCallerRelayLatency(callID string, ack, relayNode *waBinary.
 	}
 	m.callerRelayLatencySent = true
 	to, creator := m.from, m.creator
-	ringDevices := slices.Clone(m.ringDevices)
+	rungDevices := slices.Clone(m.rungDevices)
 	e.mu.Unlock()
 
 	// The same endpoint the media transport dials (connectAndAllocate).
@@ -55,7 +55,7 @@ func (e *engine) sendCallerRelayLatency(callID string, ack, relayNode *waBinary.
 	}
 	devices := offerAckDevices(ack)
 	if len(devices) == 0 {
-		devices = ringDevices
+		devices = rungDevices
 	}
 	node := signaling.BuildRelayLatency(&signaling.RelayLatencyParams{
 		CallID:       callID,

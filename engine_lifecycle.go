@@ -4,10 +4,8 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
 	"time"
 
-	waBinary "github.com/polymorfa/hypermeow/binary"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
 	"github.com/purpshell/meowcaller/signaling"
@@ -17,25 +15,14 @@ import (
 // sat too long in the server's queue, and media that never came up.
 
 const (
-	// terminateReasonRejectedElsewhere tells a callee device that another of the callee's
-	// devices declined the call.
-	terminateReasonRejectedElsewhere = "rejected_elsewhere"
-
-	// A <reject> with one of these reasons speaks for the device, not for the callee.
-	rejectReasonBusy = "busy"
-	rejectReasonEnc  = "enc"
-
 	// EndReasonBusy ends an outgoing call whose callee devices all answered busy (or could
 	// not open the offer) and none was left ringing.
 	EndReasonBusy = "busy"
 	// EndReasonOfferTimeout ends an outgoing call whose offer got no relay from the server.
 	EndReasonOfferTimeout = "offer_timeout"
-	// EndReasonMediaFailed ends a call whose media never came up, or stopped for good.
+	// EndReasonMediaFailed ends a call whose relay never answered the allocate. Media that
+	// stops on its own later ends the call with "media_lost" (terminateAfterMediaLoss).
 	EndReasonMediaFailed = "media_failed"
-
-	// staleOfferQueuedSecs is the first queued time at which an offer no longer rings.
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/wacore/src/types/call.rs#L497-L517
-	staleOfferQueuedSecs = 30
 
 	// offerRelayTimeout is how long an outgoing offer waits for the ack that carries its relay.
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/cf8a126/src/voip/facade.rs#L2373
@@ -89,6 +76,7 @@ func (m *engineCall) stillRinging() int {
 // takes that device out of the ring; a decline ends the call and dismisses the callee's
 // other devices.
 func (e *engine) onReject(ev *events.CallReject) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/694e8185d12493f7f3d5f09082e647da8b0f91ec/src/voip/direct_ingress.rs#L506-L520
 	reason := ""
 	if ev.Data != nil {
 		reason = ev.Data.AttrGetter().OptionalString("reason")
@@ -99,20 +87,27 @@ func (e *engine) onReject(ev *events.CallReject) {
 		e.mu.Unlock()
 		return
 	}
-	direct := m.direction == CallDirectionOutgoing && !m.group
+	// A group participant's reject is that participant's, and on an inbound call a reject
+	// comes from another device of this account declining for itself: the caller's
+	// <terminate> is what ends the call there.
+	if m.group || m.direction == CallDirectionIncoming {
+		e.mu.Unlock()
+		e.c.log.Debug().Str("call_id", ev.CallID).Str("from", ev.From.String()).Str("reason", reason).
+			Msg("reject keeps the call: a group participant's, or another device of ours declining for itself")
+		return
+	}
 	// Only the device that answered ends an answered call (see terminateFromRingingSibling).
-	if direct && !m.answeredBy.IsEmpty() && !ev.From.IsEmpty() &&
+	if !m.answeredBy.IsEmpty() && !ev.From.IsEmpty() &&
 		ev.From.User == m.answeredBy.User && ev.From.Server == m.answeredBy.Server && ev.From.Device != m.answeredBy.Device {
 		e.mu.Unlock()
 		e.c.log.Info().Str("call_id", ev.CallID).Str("from", ev.From.String()).Msg("ignored a reject from a peer device that did not answer")
 		return
 	}
-	if direct && m.answeredBy.IsEmpty() && !ev.From.IsEmpty() && rejectIsDeviceBusy(reason) {
+	if m.answeredBy.IsEmpty() && !ev.From.IsEmpty() && rejectIsDeviceBusy(reason) {
 		if !hasCallDevice(m.busyDevices, ev.From) {
 			m.busyDevices = append(m.busyDevices, ev.From)
 		}
 		m.busyReason = reason
-		m.ringDevices = withoutCallDevice(m.ringDevices, ev.From)
 		wait := time.Until(m.offeredAt.Add(busySettle))
 		e.mu.Unlock()
 		e.c.log.Info().Str("call_id", ev.CallID).Str("from", ev.From.String()).Str("reason", reason).
@@ -127,11 +122,6 @@ func (e *engine) onReject(ev *events.CallReject) {
 		e.endIfNobodyRings(ev.CallID, m)
 		return
 	}
-	var siblings []types.JID
-	if direct {
-		siblings, m.ringDevices = m.ringDevices, nil
-	}
-	creator := m.creator
 	e.mu.Unlock()
 	e.c.log.Info().
 		Str("call_id", ev.CallID).
@@ -141,8 +131,42 @@ func (e *engine) onReject(ev *events.CallReject) {
 	e.c.diag.Emit("meta", map[string]any{
 		"event": "peer_reject", "call_id": ev.CallID, "from": ev.From.String(), "reason": reason,
 	})
+	e.dismissOtherCalleeDevices(ev.CallID, ev.From, terminateReasonRejectedElsewhere)
 	e.finishCall(ev.CallID, "rejected")
-	e.dismissRingingSiblings(ev.CallID, creator, ev.From, siblings, terminateReasonRejectedElsewhere)
+}
+
+// dismissAfterCalleeTerminate tells the callee's other devices to stop ringing when one of
+// them ends an outgoing 1:1 call nobody answered: the phone gives up ringing after about
+// 45 s and says so with <terminate reason="timeout">. The server routes call signaling per
+// device, so a companion that is not told rings on to its own timeout (seen on a real call
+// on 2026-12-14: a linked companion rang 44 s past the phone's timeout). The reference
+// leaves a terminate to deregister the call and dismisses only on accept or decline.
+func (e *engine) dismissAfterCalleeTerminate(ev *events.CallTerminate) {
+	e.mu.Lock()
+	m := e.calls[ev.CallID]
+	if m == nil || m.group || m.direction != CallDirectionOutgoing || !m.answeredBy.IsEmpty() ||
+		ev.From.IsEmpty() || len(m.rungDevices) == 0 {
+		e.mu.Unlock()
+		return
+	}
+	devices := withoutCallDevice(m.rungDevices, ev.From)
+	m.rungDevices = nil
+	creator := m.creator
+	e.mu.Unlock()
+	for _, dev := range devices {
+		params := &signaling.TerminateParams{CallID: ev.CallID, To: dev, CallCreator: creator}
+		if ev.Reason != "" {
+			reason := ev.Reason
+			params.Reason = &reason
+		}
+		term := signaling.BuildTerminate(params)
+		term.Attrs["id"] = e.nextCallNodeID()
+		if err := e.transmitCallNode(context.Background(), term); err != nil {
+			e.c.log.Warn().Err(err).Str("call_id", ev.CallID).Str("device", dev.String()).Msg("dismiss callee device failed")
+			continue
+		}
+		e.c.log.Debug().Str("call_id", ev.CallID).Str("device", dev.String()).Str("reason", ev.Reason).Msg("dismissed callee device after another one ended the call")
+	}
 }
 
 // endIfNobodyRings ends an outgoing 1:1 call a device answered busy to, once no other
@@ -175,8 +199,8 @@ func (e *engine) terminateTargets(c *Call) (targets []types.JID, creator types.J
 	if m == nil {
 		return []types.JID{c.peer}, c.peer
 	}
-	if m.direction == CallDirectionOutgoing && !m.group && m.answeredBy.IsEmpty() && len(m.ringDevices) > 0 {
-		return slices.Clone(m.ringDevices), m.creator
+	if m.direction == CallDirectionOutgoing && !m.group && m.answeredBy.IsEmpty() && len(m.rungDevices) > 0 {
+		return slices.Clone(m.rungDevices), m.creator
 	}
 	return []types.JID{m.from}, m.creator
 }
@@ -212,7 +236,7 @@ func (e *engine) endCall(callID, reason string) {
 	}
 }
 
-// failMedia ends a 1:1 call whose media never came up or stopped for good: without it the
+// failMedia ends a 1:1 call whose media never came up: without it the
 // call stays "connecting" on both sides until someone gives up. A group call is left to its
 // own control plane.
 func (e *engine) failMedia(callID, reason string) {
@@ -241,24 +265,6 @@ func (e *engine) watchOfferRelay(callID string, m *engineCall) {
 	})
 }
 
-// noteOfferAge reads how long an inbound <offer> waited in the server's offline queue (the
-// <call> stanza's e attribute, which the offer event does not carry) and marks one that
-// waited too long, so onOffer does not ring it: the caller gave up long ago, there is no
-// relay behind it, and answering it only earns an error.
-func (e *engine) noteOfferAge(callNode, offer *waBinary.Node) {
-	callID := offer.AttrGetter().OptionalString("call-id")
-	queued, err := strconv.Atoi(callNode.AttrGetter().OptionalString("e"))
-	if callID == "" || err != nil || queued < staleOfferQueuedSecs {
-		return
-	}
-	e.mu.Lock()
-	if e.staleOffers == nil {
-		e.staleOffers = make(map[string]int)
-	}
-	e.staleOffers[callID] = queued
-	e.mu.Unlock()
-}
-
 // reportLateCall hands a stale 1:1 offer to the application as a call it missed. A group
 // invite is left out, and so is an offer that already says how the call ended (answered or
 // declined on another device of this account): neither is a call nobody took.
@@ -280,14 +286,4 @@ func (e *engine) reportLateCall(ev *events.CallOffer, queuedSecs int) {
 		Video:  signaling.OfferHasVideo(ev.Data),
 		Queued: time.Duration(queuedSecs) * time.Second,
 	})
-}
-
-// takeStaleOffer reports whether the offer for callID was marked stale, and for how long
-// it was queued.
-func (e *engine) takeStaleOffer(callID string) (queuedSecs int, stale bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	queuedSecs, stale = e.staleOffers[callID]
-	delete(e.staleOffers, callID)
-	return queuedSecs, stale
 }

@@ -113,6 +113,14 @@ func (c *RelayMediaChannel) Send(data []byte) (int, error) {
 	return n, nil
 }
 
+// BufferedAmount reports the bytes the channel has accepted but not yet put on
+// the wire. The media channel neither retransmits nor pushes back, so a send
+// rate above the link's shows up here first.
+func (c *RelayMediaChannel) BufferedAmount() uint64 {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip_control/transport.rs#L131-L133
+	return c.dc.BufferedAmount()
+}
+
 // Recv reads one DataChannel message into buf, returning its length.
 func (c *RelayMediaChannel) Recv(buf []byte) (int, error) {
 	// NOT VALIDATED: no vector exists for the live transport; exercised only against a real relay.
@@ -126,13 +134,6 @@ func (c *RelayMediaChannel) Recv(buf []byte) (int, error) {
 	}
 	c.log.Trace().Int("packet_bytes", n).Msg("received relay packet")
 	return n, nil
-}
-
-// SendBacklog is how many bytes written to the channel still wait to leave. The channel neither
-// retransmits nor pushes back, so it only grows while more is sent than the link takes, and
-// every packet queued behind it, audio included, arrives that much later.
-func (c *RelayMediaChannel) SendBacklog() uint64 {
-	return c.dc.BufferedAmount()
 }
 
 // SetReadDeadline makes a Recv still blocked at t return an error wrapping
@@ -162,7 +163,7 @@ func ConnectRelayMedia(relayAddr *net.UDPAddr, opts ...Option) (*RelayMediaChann
 	}
 
 	// 1. UDP socket.
-	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	udp, err := openMediaSocket(cfg, relayAddr)
 	if err != nil {
 		lg.Debug().Err(err).Msg("relay media connect failed")
 		return nil, &CallTransportError{Op: "connect", Err: fmt.Errorf("bind udp: %w", err)}
@@ -193,32 +194,62 @@ func ConnectRelayMedia(relayAddr *net.UDPAddr, opts ...Option) (*RelayMediaChann
 	cleanup = append(cleanup, assoc.Close)
 	lg.Debug().Msg("relay sctp association established")
 
-	// 4. Pre-negotiated DataChannel id=0, opened the way WA Web opens it: unordered,
-	// never retransmitted. Media must not ride a reliable, ordered stream: one lost
-	// packet holds back every later one until it is retransmitted, so loss on the way
-	// to the relay reaches the peer as a stall and a burst instead of as loss, and
-	// the peer's reception reports never show it.
-	// The reliability goes on the SCTP stream itself: datachannel applies the channel
-	// type only when the open handshake is acknowledged, and a pre-negotiated channel
-	// has no handshake.
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/6e89a564cd3a28943df0e1896ec55120e59b21f8/src/voip/transport/native.rs#L128-L136
+	// 4. Pre-negotiated DataChannel id=0. LoggerFactory is required: datachannel
+	// does not default it and dereferences it on construction.
+	// datachannel.Dial applies the channel type only after a DCEP ACK, which a
+	// pre-negotiated channel never gets, so the stream reliability is set here.
 	stream, err := assoc.OpenStream(0, sctp.PayloadTypeWebRTCBinary)
 	if err != nil {
-		return fail(fmt.Errorf("sctp open stream: %w", err))
+		return fail(fmt.Errorf("datachannel open stream: %w", err))
 	}
-	stream.SetReliabilityParams(true, sctp.ReliabilityTypeRexmit, 0)
-	// LoggerFactory is required: datachannel does not default it and dereferences it
-	// on construction.
-	dc, err := datachannel.Client(stream, &datachannel.Config{
-		ChannelType:   datachannel.ChannelTypePartialReliableRexmitUnordered,
-		Negotiated:    true,
-		Label:         DataChannelLabel,
-		LoggerFactory: logging.NewDefaultLoggerFactory(),
-	})
+	applyMediaReliability(stream)
+	dc, err := datachannel.Client(stream, mediaDataChannelConfig())
 	if err != nil {
 		return fail(fmt.Errorf("datachannel open: %w", err))
 	}
 	lg.Debug().Str("label", DataChannelLabel).Msg("relay datachannel open")
 
 	return &RelayMediaChannel{udp: udp, dtlsConn: dtlsConn, assoc: assoc, dc: dc, log: lg}, nil
+}
+
+// openMediaSocket returns the datagram socket for one relay connection: the
+// caller's, when WithPacketConn is set, or a host UDP socket.
+func openMediaSocket(cfg config, relayAddr *net.UDPAddr) (net.PacketConn, error) {
+	if cfg.packetConn == nil {
+		return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	}
+	conn, err := cfg.packetConn(relayAddr)
+	if err != nil {
+		return nil, err
+	}
+	if conn == nil {
+		return nil, errors.New("media packet conn factory returned no socket")
+	}
+	return conn, nil
+}
+
+// mediaDataChannelConfig is the relay media DataChannel: pre-negotiated id 0,
+// unordered, with no retransmissions. Media is real-time, so a lost or late
+// packet is dropped rather than retransmitted or held for ordering.
+func mediaDataChannelConfig() *datachannel.Config {
+	// Source of truth: WAWebVoipRelayConnectionUtils (WA Web 1057172481) BASE_DATA_CHANNEL_OPTIONS = {negotiated: true, id: 0, ordered: false, maxRetransmits: 0}
+	return &datachannel.Config{
+		ChannelType:          datachannel.ChannelTypePartialReliableRexmitUnordered,
+		ReliabilityParameter: 0,
+		Negotiated:           true,
+		Label:                DataChannelLabel,
+		LoggerFactory:        logging.NewDefaultLoggerFactory(),
+	}
+}
+
+// reliabilitySetter is the part of *sctp.Stream that sets its delivery mode.
+type reliabilitySetter interface {
+	SetReliabilityParams(unordered bool, relType byte, relVal uint32)
+}
+
+// applyMediaReliability makes a media stream unordered with zero
+// retransmissions, matching mediaDataChannelConfig.
+func applyMediaReliability(s reliabilitySetter) {
+	// Source of truth: WAWebVoipRelayConnectionUtils (WA Web 1057172481) BASE_DATA_CHANNEL_OPTIONS = {negotiated: true, id: 0, ordered: false, maxRetransmits: 0}
+	s.SetReliabilityParams(true, sctp.ReliabilityTypeRexmit, 0)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,9 @@ type Client struct {
 	log  zerolog.Logger
 	diag *diag.Recorder
 	eng  *engine
+
+	offerGate       func(IncomingOffer) bool
+	mediaPacketConn func(relayAddr *net.UDPAddr) (net.PacketConn, error)
 
 	getGroupInfo func(context.Context, types.JID) (*types.GroupInfo, error)
 	ownGroupJIDs func() []types.JID
@@ -55,7 +59,9 @@ func NewClient(wa *whatsmeow.Client, opts ...Option) *Client {
 	cfg := resolveConfig(opts)
 	c := &Client{
 		wa: wa, log: cfg.log, diag: cfg.diag,
-		getGroupInfo: wa.GetGroupInfo,
+		offerGate:       cfg.offerGate,
+		mediaPacketConn: cfg.mediaPacketConn,
+		getGroupInfo:    wa.GetGroupInfo,
 		ownGroupJIDs: func() []types.JID {
 			return []types.JID{wa.Store.GetJID(), wa.Store.GetLID()}
 		},
@@ -212,6 +218,14 @@ func remoteGroupCallTargets(
 	return targets
 }
 
+// HookError reports whether the library could install its handlers into the
+// wrapped whatsmeow client. When it is not nil, inbound offers still arrive as
+// whatsmeow events but outbound calls and relay allocation do not work, so a
+// caller should treat calls as unavailable. Check it after a whatsmeow update.
+func (c *Client) HookError() error {
+	return c.eng.requireRawCallAdapter()
+}
+
 // OnIncomingCall registers the listener fired for each inbound call offer. The handler
 // receives a Call that has not been answered yet; call Answer or Reject on it. Only the
 // most recently registered listener is used.
@@ -222,7 +236,7 @@ func (c *Client) OnIncomingCall(fn func(*Call)) {
 }
 
 // LateCall is a 1:1 call whose offer reached this client too late to ring (see
-// staleOfferQueuedSecs): the caller rang while this client was offline and gave up.
+// staleOfferQueueTime): the caller rang while this client was offline and gave up.
 type LateCall struct {
 	ID    string
 	From  types.JID
