@@ -379,7 +379,7 @@ func TestInboundFECRebuildsALostPacketFromThePeersRepair(t *testing.T) {
 			nalu[i] = byte(i*7 + frame)
 		}
 		payloads := PackageH264NALU(nalu)
-		sender.BeginAccessUnit(len(payloads))
+		sender.BeginAccessUnit(len(payloads), uint64(frame)*59)
 		for i, payload := range payloads {
 			packet := h264TestPacket(sequence, uint32(3000*(frame+1)), i == len(payloads)-1, payload)
 			sequence++
@@ -489,5 +489,37 @@ func TestInboundFECKeepsReorderedSlicesOfAMultislicePicture(t *testing.T) {
 	}
 	if stats := fec.TakeStats(); recovery || stats.GapsSkipped != 0 {
 		t.Fatalf("recovery %v, stats %+v", recovery, stats)
+	}
+}
+
+// A slow stream under loss, end to end: one packet per picture at 17 pictures per second, every
+// tenth packet lost. Each lost packet is rebuilt before its hold runs out, so no gap is skipped
+// and no keyframe is asked for.
+func TestInboundFECRebuildsASlowStreamsLossesInTime(t *testing.T) {
+	sender := NewVideoFECSender(DefaultVideoFECConfig())
+	var fec InboundFEC
+	sequence := uint16(1)
+	delivered := 0
+	const frames = 200
+	for frame := 0; frame < frames; frame++ {
+		now := uint64(frame) * 59
+		sender.BeginAccessUnit(1, now)
+		packet := h264TestPacket(sequence, uint32(frame)*5310, true, []byte{0x41, byte(frame)})
+		repairs := sender.Push(packet)
+		delivered += len(fec.Poll(now))
+		if frame%10 != 3 {
+			delivered += len(fec.Arrive(now, sequence, packet))
+		}
+		for _, repair := range repairs {
+			delivered += len(fec.Repair(now, fecTestSSRC, repair))
+		}
+		sequence++
+	}
+	stats := fec.TakeStats()
+	if stats.GapsSkipped != 0 || stats.RepairsLate != 0 {
+		t.Fatalf("gaps were given up on: %+v", stats)
+	}
+	if stats.PacketsRecovered != frames/10 || delivered != frames {
+		t.Fatalf("recovered %d of %d lost, delivered %d of %d", stats.PacketsRecovered, frames/10, delivered, frames)
 	}
 }

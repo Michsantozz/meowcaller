@@ -49,6 +49,9 @@ var (
 // CleanInterleave or LossyInterleave deep (clamped to 1..8): a span of depth times the group size
 // consecutive packets is dealt round-robin to depth groups, so a burst of up to depth consecutive
 // losses costs each group at most one packet, which its repair packet rebuilds.
+//
+// A span stays open at most MaxSpanMs: a receiver gives up on a lost packet after a short hold
+// (FECHoldMs here), and a repair packet that arrives later rebuilds nothing.
 type VideoFECConfig struct {
 	Enabled bool
 	// Video packets per FEC packet on a clean path, and while the peer reports loss.
@@ -57,11 +60,18 @@ type VideoFECConfig struct {
 	LossThreshold uint8
 	// Groups interleaved in one span on a clean path, and while the peer reports loss.
 	CleanInterleave, LossyInterleave uint8
+	// The longest a span waits for more packets, in milliseconds from its first access unit.
+	// Zero waits for a full span however long that takes.
+	MaxSpanMs uint16
 }
 
-// DefaultVideoFECConfig is what WhatsApp's own clients were measured sending.
+// DefaultVideoFECConfig is what WhatsApp's own clients were measured sending, with spans closed
+// in time for a receiver that holds FECHoldMs: the hold less 20 ms of network jitter.
 func DefaultVideoFECConfig() VideoFECConfig {
-	return VideoFECConfig{Enabled: true, CleanGroup: 8, LossyGroup: 4, LossThreshold: 5, CleanInterleave: 2, LossyInterleave: 3}
+	return VideoFECConfig{
+		Enabled: true, CleanGroup: 8, LossyGroup: 4, LossThreshold: 5, CleanInterleave: 2, LossyInterleave: 3,
+		MaxSpanMs: uint16(FECHoldMs - 20),
+	}
 }
 
 func rtpIdentity(packet []byte) (sequence uint16, ssrc uint32, ok bool) {
@@ -186,15 +196,24 @@ func fecMaxSpan(depth int) int {
 // enough for a span; a large one is cut into several spans of about the same size, or, where
 // those would take a mask past two bytes, into whole spans with the rest carried over.
 //
-// Not safe for concurrent use.
+// A span that would stay open past the config's MaxSpanMs closes short, on the last packet of
+// the access unit being sent: at a low packet rate a full span takes longer to fill than a
+// receiver holds a gap. A short span gets one repair packet per group's worth of packets, so the
+// share of repair packets stays what the config asks for down to a span smaller than one group.
+//
+// Times are milliseconds on any monotonic clock the caller keeps. Not safe for concurrent use.
 type VideoFECSender struct {
 	config       VideoFECConfig
 	fractionLost uint8
-	// One parity per interleaved group of the current span; its length is the span's depth.
-	groups    []fecParity
-	spanCount int
-	spanBase  uint16
-	spanSSRC  uint32
+	// The current span's packets, oldest first, kept until the span closes.
+	span     [][]byte
+	spanBase uint16
+	spanSSRC uint32
+	// When the access unit that opened the current span began, and when the latest one did.
+	spanSince, lastBegin uint64
+	begun                bool
+	// One parity per interleaved group of the span being closed.
+	groups []fecParity
 	// The size of each span the current access unit closes, counting packets carried over.
 	plan []int
 }
@@ -228,19 +247,29 @@ func (s *VideoFECSender) spanSize() int {
 // GroupSize is the video packets per repair packet at the moment.
 func (s *VideoFECSender) GroupSize() int { return s.spanSize() / s.depth() }
 
-// BeginAccessUnit plans the spans for an access unit of packets packets, before its first is pushed.
-func (s *VideoFECSender) BeginAccessUnit(packets int) {
+// BeginAccessUnit plans the spans for an access unit of packets packets that begins at now,
+// before its first is pushed.
+func (s *VideoFECSender) BeginAccessUnit(packets int, now uint64) {
 	s.plan = s.plan[:0]
 	if !s.config.Enabled {
 		return
 	}
+	// The next access unit is expected one interval from now, as this one followed the last.
+	interval, known := uint64(0), s.begun
+	if known && now > s.lastBegin {
+		interval = now - s.lastBegin
+	}
+	s.lastBegin, s.begun = now, true
 	span, depth := s.spanSize(), s.depth()
-	// A new loss reading can shrink the target below the carried span, or change its depth.
-	if s.spanCount >= span || (s.spanCount != 0 && len(s.groups) != depth) {
+	// A new loss reading can shrink the target below the carried span.
+	if len(s.span) >= span {
 		s.resetSpan()
 	}
-	total := s.spanCount + packets
+	total := len(s.span) + packets
 	if total < span {
+		if total > 0 && s.overdue(now, interval, known) {
+			s.plan = append(s.plan, total)
+		}
 		return
 	}
 	spans := total / span
@@ -262,11 +291,27 @@ func (s *VideoFECSender) BeginAccessUnit(packets int) {
 	}
 }
 
-func (s *VideoFECSender) resetSpan() {
-	for i := range s.groups {
-		s.groups[i].reset()
+// overdue reports whether a span still short after the access unit beginning at now would be
+// open past MaxSpanMs by the time the next one closes it. With no interval measured yet nothing
+// says when that is, and the span closes now.
+func (s *VideoFECSender) overdue(now, interval uint64, known bool) bool {
+	limit := uint64(s.config.MaxSpanMs)
+	if limit == 0 {
+		return false
 	}
-	s.spanCount = 0
+	if !known {
+		return true
+	}
+	var open uint64
+	if len(s.span) > 0 && now > s.spanSince {
+		open = now - s.spanSince
+	}
+	return open+interval > limit
+}
+
+func (s *VideoFECSender) resetSpan() {
+	clear(s.span)
+	s.span = s.span[:0]
 }
 
 // Reset drops the span and the plan in progress (a renumbered stream, a gated sender).
@@ -275,50 +320,63 @@ func (s *VideoFECSender) Reset() {
 	s.plan = s.plan[:0]
 }
 
-// Push adds one plaintext RTP packet of the planned access unit. When it closes a span it
-// returns the span's repair payloads, which go on the wire right after it in this order.
+// Push adds one plaintext RTP packet of the planned access unit and keeps it until its span
+// closes: the caller must not modify it afterwards. When it closes a span it returns the span's
+// repair payloads, which go on the wire right after it in this order.
 func (s *VideoFECSender) Push(packet []byte) [][]byte {
 	if !s.config.Enabled {
 		return nil
 	}
 	sequence, ssrc, ok := rtpIdentity(packet)
-	if !ok {
+	if !ok || len(packet)-rtpFixedLen > 0xffff {
 		s.Reset()
 		return nil
 	}
-	if s.spanCount != 0 && (ssrc != s.spanSSRC || sequence != s.spanBase+uint16(s.spanCount)) {
+	if len(s.span) != 0 && (ssrc != s.spanSSRC || sequence != s.spanBase+uint16(len(s.span))) {
 		// A renumbered stream, or packets that never reached us: the span cannot be completed.
 		s.Reset()
 	}
-	if s.spanCount == 0 {
-		s.spanBase, s.spanSSRC = sequence, ssrc
-		depth := s.depth()
-		for len(s.groups) < depth {
-			s.groups = append(s.groups, fecParity{})
+	if len(s.span) == 0 {
+		s.spanBase, s.spanSSRC, s.spanSince = sequence, ssrc, s.lastBegin
+	}
+	s.span = append(s.span, packet)
+	if len(s.plan) == 0 {
+		if len(s.span) >= s.spanSize() {
+			s.resetSpan()
 		}
-		s.groups = s.groups[:depth]
-	}
-	depth := len(s.groups)
-	if !s.groups[s.spanCount%depth].add(packet) {
-		s.Reset()
 		return nil
 	}
-	s.spanCount++
-	if len(s.plan) == 0 && s.spanCount >= s.spanSize() {
-		s.resetSpan()
-		return nil
-	}
-	if len(s.plan) == 0 || s.plan[0] != s.spanCount {
+	if s.plan[0] != len(s.span) {
 		return nil
 	}
 	s.plan = s.plan[1:]
+	return s.closeSpan()
+}
+
+// closeSpan returns the repair payloads of the span so far and starts a fresh one.
+func (s *VideoFECSender) closeSpan() [][]byte {
+	defer s.resetSpan()
+	count, group := len(s.span), s.GroupSize()
+	// A span closed short has fewer groups: one per group's worth of packets.
+	depth := min(s.depth(), (count+group-1)/group)
+	for len(s.groups) < depth {
+		s.groups = append(s.groups, fecParity{})
+	}
+	groups := s.groups[:depth]
+	for i := range groups {
+		groups[i].reset()
+	}
+	for i, packet := range s.span {
+		if !groups[i%depth].add(packet) {
+			return nil
+		}
+	}
 	// Keep a full interleave depth between the last media packet of each group and its repair,
 	// including when the span ends partway through a round.
-	first := s.spanCount % depth
-	s.spanCount = 0
+	first := count % depth
 	repairs := make([][]byte, 0, depth)
 	for i := 0; i < depth; i++ {
-		if repair := s.groups[(first+i)%depth].take(); repair != nil {
+		if repair := groups[(first+i)%depth].take(); repair != nil {
 			repairs = append(repairs, repair)
 		}
 	}

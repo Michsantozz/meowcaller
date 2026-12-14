@@ -7,6 +7,20 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### meowcaller — a video repair span closes before the receiver gives up
+- `rtp.VideoFECSender` closes a span short once it would stay open past `VideoFECConfig.MaxSpanMs`
+  (default 80 ms: `FECHoldMs` less 20 ms of jitter), on the last packet of the access unit being
+  sent. `BeginAccessUnit` now takes the time the access unit begins.
+- Why: a span waited for 16 packets however long that took. At one packet per picture and 17
+  pictures per second that is almost a second, and the receiver skips a gap after 100 ms, so
+  the repair packet rebuilt nothing. Measured engine to engine at 5% loss: 138 repair packets
+  received, 10 packets rebuilt, 17 gaps skipped, 6 freezes. whatsapp-rust 358e0ad3 has the same
+  span rule; this one is ours.
+- A span closed short gets one repair packet per group's worth of packets, so the share of
+  repair packets stays the configured one (1 to 8 clean, 1 to 4 under loss) down to a span
+  smaller than one group. The sender keeps the span's packets and builds the parity at close.
+- `MaxSpanMs: 0` waits for a full span, as before.
+
 ### meowcaller — our video answers the peer's NACKs
 - A 1:1 call keeps its latest 512 protected video packets (`sentVideoHistory`) and sends again,
   paced, the ones a generic NACK (RTPFB fmt 1) names, at most twice each. The packet goes out

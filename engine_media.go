@@ -2116,7 +2116,7 @@ func (vs *videoSender) protectAccessUnitLocked(au []byte, duration time.Duration
 	}
 	packets := make([][]byte, 0, len(payloads))
 	if vs.fec != nil {
-		vs.fec.sender.BeginAccessUnit(len(payloads))
+		vs.fec.sender.BeginAccessUnit(len(payloads), uint64(time.Now().UnixMilli()))
 	}
 	for i, payload := range payloads {
 		header := vs.stream.NextPacket(i == len(payloads)-1, mediaFrameInfo)

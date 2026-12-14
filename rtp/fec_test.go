@@ -83,7 +83,7 @@ func TestFECSenderRebuildsAnyBurstOfDepthLosses(t *testing.T) {
 	repairs := map[int][][]byte{} // index of the packet a span closed on -> its repair payloads
 	sequence := uint16(65530)     // wraps inside the run
 	for frame, size := range []int{1, 2, 40, 3, 1, 1, 9, 16, 2} {
-		sender.BeginAccessUnit(size)
+		sender.BeginAccessUnit(size, 0)
 		for i := 0; i < size; i++ {
 			packet := fecVideoPacket(sequence, uint32(frame)*4500, i == size-1, 200+int(sequence%700))
 			sequence++
@@ -342,5 +342,106 @@ func TestVideoFECHeaderDropsTheFrameInformation(t *testing.T) {
 	got := hex.EncodeToString(EncodeVideoFECHeader(last, 0xaabbccdd, 1))
 	if want := "90e7000101020304aabbccdddebe0003512e2a61002b910ff5000000"; got != want {
 		t.Fatalf("header is %s, want %s", got, want)
+	}
+}
+
+// fecTimedRepair is one repair packet of a timed run: the packets it protects and how long the
+// oldest of them waited for it.
+type fecTimedRepair struct {
+	protected []uint16
+	waitedMs  uint64
+}
+
+// fecTimedRun sends frames access units of perFrame packets, intervalMs apart.
+func fecTimedRun(sender *VideoFECSender, frames, perFrame int, intervalMs uint64) (repairs []fecTimedRepair, media int) {
+	sentAt := map[uint16]uint64{}
+	sequence := uint16(100)
+	for frame := 0; frame < frames; frame++ {
+		now := uint64(frame) * intervalMs
+		sender.BeginAccessUnit(perFrame, now)
+		for i := 0; i < perFrame; i++ {
+			packet := fecVideoPacket(sequence, uint32(frame)*4500, i == perFrame-1, 300)
+			sentAt[sequence] = now
+			sequence++
+			media++
+			for _, repair := range sender.Push(packet) {
+				header, _, _ := ParseFECHeader(repair)
+				protected := header.Protected()
+				repairs = append(repairs, fecTimedRepair{protected: protected, waitedMs: now - sentAt[protected[0]]})
+			}
+		}
+	}
+	return repairs, media
+}
+
+// At a low packet rate a full span takes far longer to fill than a receiver holds a gap: one
+// packet per picture at 17 pictures per second fills a 16-packet span in almost a second. The
+// span closes in time instead, and no packet is left without a repair packet.
+func TestFECSenderClosesASlowStreamsSpanBeforeTheReceiverGivesUp(t *testing.T) {
+	for _, perFrame := range []int{1, 2, 4} {
+		sender := NewVideoFECSender(DefaultVideoFECConfig())
+		// The first picture closes alone, with no interval measured yet; the rest go in pairs.
+		repairs, media := fecTimedRun(sender, 41, perFrame, 59)
+		protected := map[uint16]int{}
+		for _, repair := range repairs {
+			if repair.waitedMs >= FECHoldMs {
+				t.Fatalf("%d per picture: a repair packet came %d ms after its first packet", perFrame, repair.waitedMs)
+			}
+			for _, sequence := range repair.protected {
+				protected[sequence]++
+			}
+		}
+		if len(protected) != media {
+			t.Fatalf("%d per picture: %d of %d packets have a repair packet", perFrame, len(protected), media)
+		}
+		for sequence, times := range protected {
+			if times != 1 {
+				t.Fatalf("%d per picture: packet %d is in %d groups", perFrame, sequence, times)
+			}
+		}
+	}
+}
+
+// A span closed short keeps the share of repair packets the config asks for: one per group's
+// worth of packets, interleaved once there is more than one.
+func TestFECSenderSizesAShortSpansRepairToItsPackets(t *testing.T) {
+	// Two pictures of four packets fit the time a span may stay open: eight packets, one group
+	// on a clean path.
+	sender := NewVideoFECSender(DefaultVideoFECConfig())
+	repairs, media := fecTimedRun(sender, 41, 4, 59)
+	// The first picture closes alone, with no interval measured yet.
+	if got, want := len(repairs), 1+(media-4)/8; got != want {
+		t.Fatalf("clean path: %d repair packets for %d packets, want %d", got, media, want)
+	}
+	for _, repair := range repairs[1:] {
+		if len(repair.protected) != 8 {
+			t.Fatalf("clean path: a repair packet protects %d packets, want 8", len(repair.protected))
+		}
+	}
+
+	// Under loss the group is four: the same eight packets make two interleaved groups.
+	sender = NewVideoFECSender(DefaultVideoFECConfig())
+	sender.ObserveLoss(6)
+	repairs, _ = fecTimedRun(sender, 41, 4, 59)
+	for _, repair := range repairs[1:] {
+		if len(repair.protected) != 4 || repair.protected[1] != repair.protected[0]+2 {
+			t.Fatalf("lossy path: a repair packet protects %v, want four packets two apart", repair.protected)
+		}
+	}
+}
+
+// A config with no limit waits for a full span, as before.
+func TestFECSenderWithNoSpanLimitWaitsForAFullSpan(t *testing.T) {
+	config := DefaultVideoFECConfig()
+	config.MaxSpanMs = 0
+	sender := NewVideoFECSender(config)
+	repairs, _ := fecTimedRun(sender, 32, 1, 59)
+	if len(repairs) != 4 {
+		t.Fatalf("%d repair packets, want 4", len(repairs))
+	}
+	for _, repair := range repairs {
+		if len(repair.protected) != 8 {
+			t.Fatalf("a repair packet protects %d packets, want 8", len(repair.protected))
+		}
 	}
 }
