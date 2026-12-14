@@ -295,6 +295,21 @@ func (e *engine) terminateAfterMediaLoss(callID string, owner *engineCall) {
 	}
 }
 
+// describeRelayEndpoints renders every offered relay endpoint as one string each, for logs.
+func describeRelayEndpoints(rd *relayData) []string {
+	out := make([]string, 0, len(rd.endpoints))
+	for i := range rd.endpoints {
+		ep := &rd.endpoints[i]
+		addr := ""
+		if len(ep.addresses) > 0 {
+			addr = fmt.Sprintf("%s:%d", ep.addresses[0].ipv4, ep.addresses[0].port)
+		}
+		out = append(out, fmt.Sprintf("%s %s relay_id=%d token_id=%d auth_token_id=%d is_fna=%t c2r_rtt=%d",
+			ep.relayName, addr, ep.relayID, ep.tokenID, ep.authTokenID, ep.isFNA, ep.c2rRTT))
+	}
+	return out
+}
+
 // connectAndAllocate opens the relay DataChannel and sends the STUN allocate, returning
 // the channel and the allocate bytes (re-sent by the keepalive).
 //
@@ -307,6 +322,9 @@ func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSs
 	}
 	addr := &net.UDPAddr{IP: net.ParseIP(ep.addresses[0].ipv4), Port: int(ep.addresses[0].port)}
 	log.Info().Str("relay_name", ep.relayName).Str("addr", addr.String()).Msg("connecting media transport to relay")
+	// The whole offered list, so a call that connects without media shows which
+	// endpoints the other side could have picked.
+	log.Info().Bool("inbound", inbound).Strs("offered", describeRelayEndpoints(rd)).Msg("relay endpoints offered")
 	e.c.diag.Emit("relay", map[string]any{
 		"event": "endpoint", "relay_name": ep.relayName,
 		"ipv4": ep.addresses[0].ipv4, "port": ep.addresses[0].port, "token_id": ep.tokenID,
