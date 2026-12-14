@@ -7,6 +7,18 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### meowcaller — an inbound call answers on a relay the caller announced
+- `getMediaRelayEndpoint(rd, inbound=true)` now first takes the offer endpoint that matches
+  a relay the caller announced in `<relaylatency>` (kept per call in `relayData.callerRelays`,
+  arrival order). The FNA rule and the lowest-`c2r_rtt` rule stay as fallbacks.
+- Why: a library client in a datacenter gets no FNA endpoint and dials one non-FNA relay.
+  The callee went to its own FNA relay, both sides allocated fine, and no media crossed in
+  either direction. A phone announces its FNA relay first, so phone callers keep the same pick.
+- Live-validated 2026-12-14: engine-to-engine calls carry audio both ways (2 calls), and a
+  phone-to-engine call still does (announced fgyn4c01 FNA first, picked it, audio decoded).
+- Media start logs the whole offered endpoint list ("relay endpoints offered") and the
+  callee logs the caller's probes ("caller announced its relays").
+
 ### fork — merge of upstream main 59cb690 (2026-12-07/08) — `implemented`
 
 - Upstream's whatsapp-rust ports now run here in place of our own versions of the

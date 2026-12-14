@@ -54,3 +54,43 @@ func TestInboundRelayWithoutRTTFallsBackToOwnRelay(t *testing.T) {
 		t.Fatalf("inbound endpoint = %+v, want own", got)
 	}
 }
+
+// The live shape: our own FNA relay, plus the non-FNA relay a library caller dialed.
+func callerAnnouncedRelay() *relayData {
+	return parseRelayData(&waBinary.Node{Tag: "relay", Content: []waBinary.Node{
+		te2("own-fna", "0", "14", "1", [4]byte{10, 0, 0, 1}),
+		te2("caller-relay", "1", "22", "", [4]byte{10, 0, 0, 2}),
+		te2("other", "1", "8", "", [4]byte{10, 0, 0, 3}),
+	}})
+}
+
+func TestInboundRelayFollowsTheRelayTheCallerAnnounced(t *testing.T) {
+	rd := callerAnnouncedRelay()
+	rd.callerRelays = []string{"10.0.0.2:3478"}
+
+	if got := getMediaRelayEndpoint(rd, true); got == nil || got.relayName != "caller-relay" {
+		t.Fatalf("inbound endpoint = %+v, want caller-relay", got)
+	}
+	if got := getMediaRelayEndpoint(rd, false); got == nil || got.relayName != "caller-relay" {
+		t.Fatalf("outbound endpoint = %+v, want the first outbound candidate", got)
+	}
+}
+
+// A phone announces every relay it probes, its FNA one first.
+func TestInboundRelayTakesTheFirstAnnouncedRelay(t *testing.T) {
+	rd := callerAnnouncedRelay()
+	rd.callerRelays = []string{"10.0.0.1:3478", "10.0.0.3:3478", "10.0.0.2:3478"}
+
+	if got := getMediaRelayEndpoint(rd, true); got == nil || got.relayName != "own-fna" {
+		t.Fatalf("inbound endpoint = %+v, want own-fna", got)
+	}
+}
+
+func TestInboundRelayIgnoresAnAnnouncedRelayTheOfferLacks(t *testing.T) {
+	rd := callerAnnouncedRelay()
+	rd.callerRelays = []string{"10.9.9.9:3478"}
+
+	if got := getMediaRelayEndpoint(rd, true); got == nil || got.relayName != "own-fna" {
+		t.Fatalf("inbound endpoint = %+v, want own-fna", got)
+	}
+}

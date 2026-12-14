@@ -1060,6 +1060,9 @@ func (e *engine) onRelay(callID string, data *waBinary.Node) {
 		e.mu.Unlock()
 		return
 	}
+	if m.relay != nil {
+		rd.callerRelays = m.relay.callerRelays
+	}
 	m.relay = rd
 	if !rd.peerJID.IsEmpty() {
 		peerLID = rd.peerJID.String()
@@ -1105,6 +1108,7 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
 			addr:      nodeBytes(te),
 		})
 	}
+	e.noteCallerRelays(ev, probes)
 	for _, p := range probes {
 		resp := signaling.BuildRelayLatency(&signaling.RelayLatencyParams{
 			CallID:       ev.CallID,
@@ -1120,6 +1124,27 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
 			return
 		}
 	}
+}
+
+// noteCallerRelays remembers which relays the caller announced, so the answer allocates
+// on a relay the caller is actually connected to.
+func (e *engine) noteCallerRelays(ev *events.CallRelayLatency, probes []rlProbe) {
+	announced := make([]string, 0, len(probes))
+	desc := make([]string, 0, len(probes))
+	for _, p := range probes {
+		addr := ""
+		if len(p.addr) == 6 {
+			addr = fmt.Sprintf("%d.%d.%d.%d:%d", p.addr[0], p.addr[1], p.addr[2], p.addr[3], binary.BigEndian.Uint16(p.addr[4:6]))
+			announced = append(announced, addr)
+		}
+		desc = append(desc, fmt.Sprintf("%s %s latency=%d", p.relayName, addr, p.latency))
+	}
+	e.mu.Lock()
+	if m := e.calls[ev.CallID]; m != nil && m.relay != nil {
+		m.relay.callerRelays = append(m.relay.callerRelays, announced...)
+	}
+	e.mu.Unlock()
+	e.c.log.Info().Str("call_id", ev.CallID).Str("from", ev.From.String()).Strs("probes", desc).Msg("caller announced its relays")
 }
 
 // onPreAccept records that the peer's device received and started preparing an outgoing call.
@@ -1938,6 +1963,9 @@ type relayData struct {
 	relayKeyASCII []byte   // raw <key> content — the STUN MESSAGE-INTEGRITY key
 	relayTokens   [][]byte // indexed <token id=…>
 	endpoints     []relayEndpoint
+	// callerRelays are the relay addresses (ip:port) the caller announced in its
+	// <relaylatency> probes, in arrival order. Only set on an inbound call.
+	callerRelays []string
 	peerJID       types.JID
 }
 
@@ -2103,8 +2131,22 @@ func parseRelayData(node *waBinary.Node) *relayData {
 // peer's media (the callee connects but hears nothing). When the offer marks no FNA
 // endpoint, the caller's relay is the peer-side one (auth_token_id=0) with the lowest
 // c2r_rtt.
+//
+// The caller's own word beats both guesses: a relay it announced in <relaylatency> is one
+// it is connected to. A phone announces its FNA relay first, so this agrees with the FNA
+// rule there. A caller that dials a single non-FNA relay (another library client, which
+// gets no FNA endpoint in a datacenter) is only reachable on that relay: allocating on
+// our own FNA relay connects with no media in either direction. Proven live both ways.
 func getMediaRelayEndpoint(rd *relayData, inbound bool) *relayEndpoint {
 	if inbound {
+		for _, announced := range rd.callerRelays {
+			for i := range rd.endpoints {
+				e := &rd.endpoints[i]
+				if len(e.addresses) > 0 && fmt.Sprintf("%s:%d", e.addresses[0].ipv4, e.addresses[0].port) == announced {
+					return e
+				}
+			}
+		}
 		for i := range rd.endpoints {
 			if e := &rd.endpoints[i]; e.isFNA {
 				return e
