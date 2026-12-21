@@ -179,6 +179,10 @@ type engineCall struct {
 	// An incoming 1:1 call: inbound RTP has arrived, and the call was answered here.
 	inboundSeen bool
 	answered    bool
+	// callerRelaysAnnounced is closed when the caller of an incoming 1:1 call announces
+	// a relay, waking a media start that waits for it (awaitCallerRelays). Set only
+	// while one waits.
+	callerRelaysAnnounced chan struct{}
 
 	// What the peer said about MLow in its <capability> (capability.go): the offer's for an
 	// incoming 1:1 call, the answering device's for an outgoing one. Warned about once.
@@ -1142,9 +1146,56 @@ func (e *engine) noteCallerRelays(ev *events.CallRelayLatency, probes []rlProbe)
 	e.mu.Lock()
 	if m := e.calls[ev.CallID]; m != nil && m.relay != nil {
 		m.relay.callerRelays = append(m.relay.callerRelays, announced...)
+		if len(announced) > 0 && m.callerRelaysAnnounced != nil {
+			close(m.callerRelaysAnnounced)
+			m.callerRelaysAnnounced = nil
+		}
 	}
 	e.mu.Unlock()
 	e.c.log.Info().Str("call_id", ev.CallID).Str("from", ev.From.String()).Strs("probes", desc).Msg("caller announced its relays")
+}
+
+// callerRelayWait bounds how long an answered incoming 1:1 call holds its media start
+// for the caller's first <relaylatency> when the caller has not announced a relay yet.
+const callerRelayWait = 1500 * time.Millisecond
+
+// awaitCallerRelays holds an answered incoming 1:1 call's media start until the caller
+// announces a relay (noteCallerRelays closes announced), for at most callerRelayWait,
+// and returns the relay data to connect with. A call answered the moment it rings (a
+// PBX auto-answering through a bridge) otherwise picks its relay before the
+// announcement arrives: a library caller that dials a single non-FNA relay then sits on
+// another relay than ours and the call connects silent both ways. A phone announces its
+// FNA relay, the one the fallback picks, so waiting changes no phone call's relay.
+// It returns nil when the call ends during the wait.
+func (e *engine) awaitCallerRelays(ctx context.Context, callID string, m *engineCall, announced <-chan struct{}, rd *relayData) *relayData {
+	start := time.Now()
+	e.c.log.Info().Str("call_id", callID).Dur("max_wait", callerRelayWait).
+		Msg("waiting for the caller to announce its relays before connecting media")
+	timer := time.NewTimer(callerRelayWait)
+	defer timer.Stop()
+	heard := false
+	select {
+	case <-announced:
+		heard = true
+	case <-timer.C:
+	case <-ctx.Done():
+		return nil
+	}
+	e.mu.Lock()
+	if e.calls[callID] == m {
+		m.callerRelaysAnnounced = nil
+		if m.relay != nil {
+			rd = m.relay.snapshot()
+		}
+	}
+	e.mu.Unlock()
+	if heard {
+		e.c.log.Info().Str("call_id", callID).Dur("waited", time.Since(start)).Msg("caller announced its relays, connecting media")
+	} else {
+		e.c.log.Warn().Str("call_id", callID).Dur("waited", time.Since(start)).
+			Msg("caller announced no relay in time, connecting media on the offer's relay")
+	}
+	return rd
 }
 
 // onPreAccept records that the peer's device received and started preparing an outgoing call.
@@ -1967,6 +2018,15 @@ type relayData struct {
 	// <relaylatency> probes, in arrival order. Only set on an inbound call.
 	callerRelays []string
 	peerJID       types.JID
+}
+
+// snapshot copies rd for a media loop to read without the engine lock: the caller's
+// later announcements append to callerRelays under it, and the relay picked when the
+// media connects must stay the one it dialed.
+func (rd *relayData) snapshot() *relayData {
+	c := *rd
+	c.callerRelays = append([]string(nil), rd.callerRelays...)
+	return &c
 }
 
 func nodeBytes(n *waBinary.Node) []byte {

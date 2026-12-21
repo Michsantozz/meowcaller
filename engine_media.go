@@ -239,6 +239,17 @@ func (e *engine) maybeStartMedia(callID string) {
 		e.mu.Unlock()
 		return
 	}
+	// An answered incoming 1:1 call whose caller has announced no relay yet waits a
+	// moment for it before picking one (awaitCallerRelays), off the lock. With a
+	// single endpoint there is nothing to choose.
+	var callerRelaysAnnounced chan struct{}
+	if !m.group {
+		if m.direction == CallDirectionIncoming && len(rd.callerRelays) == 0 && len(rd.endpoints) > 1 {
+			callerRelaysAnnounced = make(chan struct{})
+			m.callerRelaysAnnounced = callerRelaysAnnounced
+		}
+		rd = rd.snapshot()
+	}
 	m.started = true
 	mctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
@@ -259,6 +270,11 @@ func (e *engine) maybeStartMedia(callID string) {
 	e.c.log.Info().Str("call_id", callID).Msg("starting media")
 	go func() {
 		defer clear(callKey)
+		if callerRelaysAnnounced != nil {
+			if rd = e.awaitCallerRelays(mctx, callID, m, callerRelaysAnnounced, rd); rd == nil {
+				return
+			}
+		}
 		err := e.runMedia(mctx, callID, call, callKey, selfLID, peerLID, rd, inbound)
 		if err != nil {
 			e.c.log.Warn().Err(err).Str("call_id", callID).Msg("media ended")

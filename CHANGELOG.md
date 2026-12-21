@@ -7,6 +7,22 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### meowcaller — an inbound call answered at once waits for the caller's relay
+- An answered incoming 1:1 call whose caller has announced no relay yet holds its media start
+  for the caller's `<relaylatency>`, at most `callerRelayWait` (1.5 s), then picks the relay
+  as before (`getMediaRelayEndpoint`). `noteCallerRelays` wakes the wait through a channel on
+  the call; no lock is held while waiting, and a call that ends during the wait connects
+  nothing. A call whose caller already announced, or whose offer has one endpoint, does not wait.
+- Why: a PBX auto-answering through a bridge answers ~300 ms after the offer, before a library
+  caller's announcement arrives. The callee fell back to its own FNA relay while the caller sat
+  on its single non-FNA relay, and the call connected silent both ways (prod, 2026-12-21). The
+  same call answered 4 s later picked the announced relay and carried audio both ways.
+- A phone announces its FNA relay first, so a phone call answered at once keeps the relay the
+  fallback gave it; it only waits for the announcement, usually well under the cap.
+- The media loop now reads a copy of the relay data taken when it connects, so an announcement
+  arriving mid-connect no longer changes the endpoint under it (and no longer races the loop).
+- Unit tests only; live validation with real calls pending.
+
 ### meowcaller — a video repair span closes before the receiver gives up
 - `rtp.VideoFECSender` closes a span short once it would stay open past `VideoFECConfig.MaxSpanMs`
   (default 80 ms: `FECHoldMs` less 20 ms of jitter), on the last packet of the access unit being
