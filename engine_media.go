@@ -677,7 +677,14 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	}
 	audioPlayout := newAudioPlayoutBuffer()
 	var audioPlayoutMu sync.Mutex
+	// Once a call mixes its participants it mixes to the end. A call that never does costs nothing:
+	// the mixing clock only starts with the first mix.
 	var groupMixing atomic.Bool
+	mixingStarted := make(chan struct{})
+	startMixing := sync.OnceFunc(func() {
+		groupMixing.Store(true)
+		close(mixingStarted)
+	})
 	defer func() {
 		if groupMixing.Load() {
 			return
@@ -690,6 +697,11 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	audioMixer := newParticipantAudioMixer()
 	var audioSinkFramer participantAudioSinkFramer
 	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-mixingStarted:
+		}
 		ticker := time.NewTicker(time.Duration(participantAudioMixChunkSamples) * time.Second / SampleRate)
 		defer ticker.Stop()
 		playoutStarted := false
@@ -699,9 +711,6 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-			}
-			if !groupMixing.Load() {
-				continue
 			}
 			_, sink := callPlayerSink(call)
 			if sink == nil {
@@ -898,7 +907,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					if err := audioPlayout.Drain(sink); err != nil {
 						log.Warn().Err(err).Msg("failed to drain direct audio before group playout")
 					}
-					groupMixing.Store(true)
+					startMixing()
 					audioPlayoutMu.Unlock()
 				}
 			}
@@ -1127,7 +1136,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		videoReception.Retain(audioReceivers.ActiveVideoSSRCs())
 		activeParticipantIDs := audioReceivers.ActiveParticipantIDs()
 		audioMixer.Retain(activeParticipantIDs)
-		groupMixing.Store(shouldStartParticipantMixing(activeParticipantIDs))
+		if shouldStartParticipantMixing(activeParticipantIDs) {
+			startMixing()
+		}
 	}
 
 	// WhatsApp associates the RTP streams with an SRTCP session. Periodic compound
