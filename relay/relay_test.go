@@ -31,16 +31,16 @@ func TestClassifyFirstByte(t *testing.T) {
 	}
 }
 
-// TestMediaDataChannelIsUnorderedWithoutRetransmits pins the relay media channel
-// to WA Web's options: negotiated id 0, ordered false, maxRetransmits 0.
-func TestMediaDataChannelIsUnorderedWithoutRetransmits(t *testing.T) {
+// TestMediaDataChannelIsUnordered pins the relay media channel to WA Web's options, negotiated
+// id 0 and ordered false, with the retransmissions pion needs (see mediaRetransmits).
+func TestMediaDataChannelIsUnordered(t *testing.T) {
 	cfg := mediaDataChannelConfig()
 	if cfg.ChannelType != datachannel.ChannelTypePartialReliableRexmitUnordered {
 		t.Fatalf("channel type = %#x, want partial-reliable rexmit unordered (%#x)",
 			cfg.ChannelType, datachannel.ChannelTypePartialReliableRexmitUnordered)
 	}
-	if cfg.ReliabilityParameter != 0 {
-		t.Fatalf("max retransmits = %d, want 0", cfg.ReliabilityParameter)
+	if cfg.ReliabilityParameter != mediaRetransmits {
+		t.Fatalf("max retransmits = %d, want %d", cfg.ReliabilityParameter, mediaRetransmits)
 	}
 	if !cfg.Negotiated || cfg.Label != DataChannelLabel {
 		t.Fatalf("negotiated=%v label=%q, want pre-negotiated %q", cfg.Negotiated, cfg.Label, DataChannelLabel)
@@ -65,7 +65,7 @@ func (r *recordedReliability) SetReliabilityParams(unordered bool, relType byte,
 func TestMediaStreamReliabilityIsAppliedDirectly(t *testing.T) {
 	var r recordedReliability
 	applyMediaReliability(&r)
-	if r.calls != 1 || !r.unordered || r.relType != sctp.ReliabilityTypeRexmit || r.relVal != 0 {
-		t.Fatalf("stream reliability = %+v, want one unordered rexmit/0 call", r)
+	if r.calls != 1 || !r.unordered || r.relType != sctp.ReliabilityTypeRexmit || r.relVal != mediaRetransmits {
+		t.Fatalf("stream reliability = %+v, want one unordered rexmit/%d call", r, mediaRetransmits)
 	}
 }

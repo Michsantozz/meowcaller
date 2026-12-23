@@ -7,6 +7,23 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### relay — a packet still on the road is no longer given up
+- The media channel allows SCTP one retransmission (`mediaRetransmits`) instead of none. pion
+  gives a packet up as soon as it was sent more often than allowed, checked while it sends it, so
+  with none every packet was given up as it left, and every acknowledgement sent the relay a
+  FORWARD TSN past all that was on the road. A packet swapped with the next one on the way then
+  reached a relay already told to skip it. WA Web's channel says `maxRetransmits: 0`, but its SCTP
+  gives a packet up only once it is known to be lost.
+- Real video calls with the relay 118 ms away, about 380 pictures sent. Before: 223 arrived, 6
+  freezes, 197 to 206 packets lost, 22700 packets sent for 6900 messages. After: 385 arrived, no
+  freeze, none lost, 9800 sent for 7300 messages. The packets it no longer sends are the
+  FORWARD TSNs; over a simulated 124 ms round trip the call takes a third less CPU.
+- The same simulation with too little uplink keeps the voice: all of it at 2 Mbit/s, as before, and
+  8.7 s of 12 at 1 Mbit/s against 4.3. With 1% and 0.3% of loss the pictures are as many or more.
+- `github.com/pion/sctp` v1.12.1 and `datachannel` v1.6.4: older ones count the first send as a
+  retransmission, and would still give a packet up as it leaves.
+- `TestSwappedPacketsReachADistantRelay`: 315 of 400 packets before, all now.
+
 ### relay — a distant relay is no longer read as a congested one
 - `RelayMediaChannel.BufferedAmount` counts only the bytes that are late: not acknowledged, and
   sent longer ago than the shortest round trip the channel has seen (`sendBacklog`). SCTP
@@ -20,7 +37,8 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
   6 now, with the same voice delivered (14 s of 15). Counting only what waits for the congestion
   window would have cut that voice to 1.6 s.
 - Unit tests, and `TestDistantRelayIsNotReadAsCongested` over a real SCTP channel with 120 ms of
-  delay; also with the race detector. Live validation with real calls pending.
+  delay; also with the race detector. Real calls: 13 pictures of about 380 arrived before, 215 to
+  273 after; what was still missing is the entry above.
 
 ### mlow — the encoder costs a third in speech and next to nothing in silence
 - Measured on one PC, codec only, share of one core per call. Speech without pauses: 3.5% before,

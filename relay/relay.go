@@ -117,8 +117,7 @@ func (c *RelayMediaChannel) Send(data []byte) (int, error) {
 
 // BufferedAmount reports the bytes the channel has accepted that are late to reach the relay:
 // neither acknowledged nor recent enough to still be on the way (see sendBacklog). The media
-// channel neither retransmits nor pushes back, so a send rate above the link's shows up here
-// first.
+// channel does not push back, so a send rate above the link's shows up here first.
 func (c *RelayMediaChannel) BufferedAmount() uint64 {
 	// The reference asks for the bytes not yet put on the wire. The data channel's own amount
 	// also holds the ones that left and are not acknowledged yet, so it is not used as it is.
@@ -234,14 +233,24 @@ func openMediaSocket(cfg config, relayAddr *net.UDPAddr) (net.PacketConn, error)
 	return conn, nil
 }
 
-// mediaDataChannelConfig is the relay media DataChannel: pre-negotiated id 0,
-// unordered, with no retransmissions. Media is real-time, so a lost or late
-// packet is dropped rather than retransmitted or held for ordering.
+// mediaRetransmits is how often SCTP may send a media packet again. WA Web's channel allows
+// none (maxRetransmits 0), which its SCTP reads as "give a packet up once it is known to be
+// lost". pion gives a packet up as soon as it was sent more often than allowed, checked while it
+// sends it: with 0, every packet is given up as it leaves, and each acknowledgement that comes
+// back sends the relay a FORWARD TSN past everything on the road. A packet that two paths swapped
+// with the next one then reaches a relay already told to skip it, and is thrown away whole. The
+// farther the relay, the more is on the road: a contact 120 ms away lost 4% of our video.
+//
+// With 1, a packet is given up only once it is reported missing and was sent one more time.
+const mediaRetransmits = 1
+
+// mediaDataChannelConfig is the relay media DataChannel: pre-negotiated id 0, unordered, and
+// given up after mediaRetransmits. Media is real-time: a packet is never held for ordering.
 func mediaDataChannelConfig() *datachannel.Config {
 	// Source of truth: WAWebVoipRelayConnectionUtils (WA Web 1057172481) BASE_DATA_CHANNEL_OPTIONS = {negotiated: true, id: 0, ordered: false, maxRetransmits: 0}
 	return &datachannel.Config{
 		ChannelType:          datachannel.ChannelTypePartialReliableRexmitUnordered,
-		ReliabilityParameter: 0,
+		ReliabilityParameter: mediaRetransmits,
 		Negotiated:           true,
 		Label:                DataChannelLabel,
 		LoggerFactory:        logging.NewDefaultLoggerFactory(),
@@ -253,9 +262,9 @@ type reliabilitySetter interface {
 	SetReliabilityParams(unordered bool, relType byte, relVal uint32)
 }
 
-// applyMediaReliability makes a media stream unordered with zero
-// retransmissions, matching mediaDataChannelConfig.
+// applyMediaReliability makes a media stream unordered with mediaRetransmits, matching
+// mediaDataChannelConfig.
 func applyMediaReliability(s reliabilitySetter) {
 	// Source of truth: WAWebVoipRelayConnectionUtils (WA Web 1057172481) BASE_DATA_CHANNEL_OPTIONS = {negotiated: true, id: 0, ordered: false, maxRetransmits: 0}
-	s.SetReliabilityParams(true, sctp.ReliabilityTypeRexmit, 0)
+	s.SetReliabilityParams(true, sctp.ReliabilityTypeRexmit, mediaRetransmits)
 }

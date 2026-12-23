@@ -2,6 +2,7 @@ package relay
 
 import (
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,11 +72,13 @@ func TestSendBacklogForgetsOldPackets(t *testing.T) {
 	}
 }
 
-// delayedConn hands every datagram on after a delay, as a distant relay would get it.
+// delayedConn hands every datagram on after a delay, as a distant relay would get it. With swap
+// on, one large datagram in four arrives behind the one sent after it.
 type delayedConn struct {
 	net.PacketConn
 	delay time.Duration
 	out   chan delayedPacket
+	swap  atomic.Bool
 }
 
 type delayedPacket struct {
@@ -87,10 +90,25 @@ type delayedPacket struct {
 func newDelayedConn(c net.PacketConn, delay time.Duration) *delayedConn {
 	d := &delayedConn{PacketConn: c, delay: delay, out: make(chan delayedPacket, 4096)}
 	go func() {
-		for p := range d.out {
+		var held *delayedPacket
+		for n := 0; ; n++ {
+			p, ok := <-d.out
+			if !ok {
+				return
+			}
 			time.Sleep(time.Until(p.at))
+			if d.swap.Load() && held == nil && n%4 == 0 && len(p.data) > 500 {
+				held = &p
+				continue
+			}
 			if _, err := c.WriteTo(p.data, p.to); err != nil {
 				return
+			}
+			if held != nil {
+				if _, err := c.WriteTo(held.data, held.to); err != nil {
+					return
+				}
+				held = nil
 			}
 		}
 	}()
@@ -102,8 +120,9 @@ func (d *delayedConn) WriteTo(b []byte, to net.Addr) (int, error) {
 	return len(b), nil
 }
 
-// serveRelay accepts one media channel on a loopback port and reads it until it closes.
-func serveRelay(t *testing.T) *net.UDPAddr {
+// serveRelay accepts one media channel on a loopback port and reads it until it closes, counting
+// the packets in received.
+func serveRelay(t *testing.T, received *atomic.Int64) *net.UDPAddr {
 	t.Helper()
 	cert, err := selfsign.GenerateSelfSigned()
 	if err != nil {
@@ -137,6 +156,9 @@ func serveRelay(t *testing.T) *net.UDPAddr {
 			if _, err := dc.Read(buf); err != nil {
 				return
 			}
+			if received != nil {
+				received.Add(1)
+			}
 		}
 	}()
 	return l.Addr().(*net.UDPAddr)
@@ -145,7 +167,7 @@ func serveRelay(t *testing.T) *net.UDPAddr {
 // A relay 120 ms away holds more than 15000 bytes of a 1.5 Mbit/s video on the road at any
 // moment. That is no congestion: read as such, it had every picture but the keyframes dropped.
 func TestDistantRelayIsNotReadAsCongested(t *testing.T) {
-	ch, err := ConnectRelayMedia(serveRelay(t), WithPacketConn(func(*net.UDPAddr) (net.PacketConn, error) {
+	ch, err := ConnectRelayMedia(serveRelay(t, nil), WithPacketConn(func(*net.UDPAddr) (net.PacketConn, error) {
 		c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
 			return nil, err
@@ -176,5 +198,43 @@ func TestDistantRelayIsNotReadAsCongested(t *testing.T) {
 	}
 	if backlog > 15_000 {
 		t.Fatalf("a clear path reads as %d bytes of backlog", backlog)
+	}
+}
+
+// A path that swaps two packets now and then loses none, however far the relay is. Told to skip
+// what was still on the road, the relay threw the later one of each pair away.
+func TestSwappedPacketsReachADistantRelay(t *testing.T) {
+	var received atomic.Int64
+	var path *delayedConn
+	ch, err := ConnectRelayMedia(serveRelay(t, &received), WithPacketConn(func(*net.UDPAddr) (net.PacketConn, error) {
+		c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return nil, err
+		}
+		path = newDelayedConn(c, 60*time.Millisecond)
+		return path, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ch.Close() }()
+	path.swap.Store(true)
+
+	const packets = 400
+	packet := make([]byte, 900)
+	tick := time.NewTicker(2 * time.Millisecond)
+	defer tick.Stop()
+	for range packets {
+		<-tick.C
+		if _, err := ch.Send(packet); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for deadline := time.Now().Add(2 * time.Second); received.Load() < packets-1 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The last packet may stay held, with nothing after it to be swapped with.
+	if got := received.Load(); got < packets-1 {
+		t.Fatalf("the relay got %d of %d packets over a path that loses none", got, packets)
 	}
 }
