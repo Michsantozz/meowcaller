@@ -138,7 +138,7 @@ func matrixMultTransp16(c [][]float32, x, y []float32, lenX int) {
 // getMaxiK: top-K indices of the K largest values in x (descending), ties toward the lower index.
 func getMaxiK(x []float32, idx []int32, k int) {
 	n := len(x)
-	used := make([]bool, n)
+	var used [LSFCBCentroids + 1]bool
 	for slot := 0; slot < k; slot++ {
 		bestI := int32(-1)
 		bestV := float32(math.Inf(-1))
@@ -464,7 +464,13 @@ func LsfQuantCond(a, nlsf, lsfqPrev []float32, voiced, lowRate int, rdWAdj float
 	}
 	var st1CbCinv [SmplLPCOrder]float32
 	matrixMultTransp16(st1.CInv, lsfqPrevReg[:], st1CbCinv[:], SmplLPCOrder)
-	we, wie := rotApplyWght(st1.Rotcond[lowRate], lsfqPrevReg[:])
+	var cells [2][SmplLPCOrder][SmplLPCOrder]float32
+	var rows [2][SmplLPCOrder][]float32
+	for i := range cells[0] {
+		rows[0][i], rows[1][i] = cells[0][i][:], cells[1][i][:]
+	}
+	we, wie := rows[0][:], rows[1][:]
+	rotApplyWght(st1.Rotcond[lowRate], lsfqPrevReg[:], we, wie)
 	cond := &condParams{
 		st1Cbhalf: st1Cbhalf,
 		st1CbCinv: st1CbCinv,
@@ -474,9 +480,9 @@ func LsfQuantCond(a, nlsf, lsfqPrev []float32, voiced, lowRate int, rdWAdj float
 	return lsfQuantCore(cb, a, nlsf, voiced, lowRate, cond, rdWAdj, surv)
 }
 
-// rotApplyWght builds wrot1 (=we) and wrot2 (=wie) for the cond centroid from the rotation matrix
+// rotApplyWght fills wrot1 (=we) and wrot2 (=wie) for the cond centroid from the rotation matrix
 // and the Laroia-weighted previous LSF (smpl_rot_apply_wght).
-func rotApplyWght(rot [][]float32, lsf []float32) (we, wie [][]float32) {
+func rotApplyWght(rot [][]float32, lsf []float32, wrot1, wrot2 [][]float32) {
 	lsfw := LsfWeightsLaroia(lsf)
 	for i := range lsfw {
 		lsfw[i] = sqrtF32(lsfw[i])
@@ -485,17 +491,10 @@ func rotApplyWght(rot [][]float32, lsf []float32) (we, wie [][]float32) {
 	for i := 0; i < SmplLPCOrder; i++ {
 		lsfwInv[i] = 1.0 / lsfw[i]
 	}
-	wrot1 := make([][]float32, SmplLPCOrder)
-	wrot2 := make([][]float32, SmplLPCOrder)
-	for i := 0; i < SmplLPCOrder; i++ {
-		wrot1[i] = make([]float32, SmplLPCOrder)
-		wrot2[i] = make([]float32, SmplLPCOrder)
-	}
 	for i := 0; i < SmplLPCOrder; i++ {
 		for j := 0; j < SmplLPCOrder; j++ {
 			wrot1[i][j] = rot[i][j] * lsfwInv[j]
 			wrot2[j][i] = rot[i][j] * lsfw[j]
 		}
 	}
-	return wrot1, wrot2
 }

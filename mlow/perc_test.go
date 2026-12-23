@@ -16,9 +16,10 @@ func TestPercFFTRoundtrip(t *testing.T) {
 		x[i] = float32(s>>9)/float32(uint32(1)<<23) - 1.0
 	}
 	f := make([]float32, n)
-	rfftForwardOrdered(x, f)
+	sc := newFFTScratch(percFFTPlan())
+	rfftForwardOrdered(x, f, sc)
 	back := make([]float32, n)
-	rfftBackwardOrdered(f, back)
+	rfftBackwardOrdered(f, back, sc)
 	for i := 0; i < n; i++ {
 		expected := x[i] * float32(n)
 		if d := math.Abs(float64(back[i] - expected)); d >= 1e-1*(1.0+math.Abs(float64(expected))) {
@@ -32,10 +33,8 @@ func TestPercModelSmoke(t *testing.T) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_perc.rs#L937-L965
 	st := NewPercModelState()
 	zero := make([]float32, 320)
-	r := SmplPercModel(st, zero, 320, 20, 0, smplMaxLResp)
-	if len(r) != smplMaxLResp {
-		t.Fatalf("len(r)=%d", len(r))
-	}
+	r := make([]float32, smplMaxLResp)
+	SmplPercModel(st, zero, 320, 20, 0, r)
 	for _, v := range r {
 		if math.Abs(float64(v)) >= 1e-6 {
 			t.Fatalf("zero input must give ~0 autocorr, got %v", v)
@@ -46,13 +45,15 @@ func TestPercModelSmoke(t *testing.T) {
 	for i := range dc {
 		dc[i] = 1.0
 	}
-	r2 := SmplPercModel(st2, dc, 320, 20, 0, smplMaxLResp)
+	r2 := make([]float32, smplMaxLResp)
+	SmplPercModel(st2, dc, 320, 20, 0, r2)
 	if r2[0] <= 0.0 {
 		t.Fatalf("DC input must give positive R[0], got %v", r2[0])
 	}
-	a := SmplPercAc2a(r2, smplMaxLResp, SmplPercEmphV[0], smplPercRespLen, SmplPercReg)
-	if len(a) != smplPercRespLen || a[0] != 1.0 {
-		t.Fatalf("ac2a: len=%d a[0]=%v", len(a), a[0])
+	a := make([]float32, smplPercRespLen)
+	SmplPercAc2a(r2, SmplPercEmphV[0], SmplPercReg, a)
+	if a[0] != 1.0 {
+		t.Fatalf("ac2a: a[0]=%v", a[0])
 	}
 }
 

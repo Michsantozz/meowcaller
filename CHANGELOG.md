@@ -7,6 +7,32 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### mlow — the encoder costs a third in speech and next to nothing in silence
+- Measured on one PC, codec only, share of one core per call. Speech without pauses: 3.5% before,
+  1.1% now (whatsapp-rust 162a04aa: 0.8%). Four seconds of speech and six of silence, repeated:
+  13.5% before, 0.6% now (whatsapp-rust: 4.9%). Allocations per packet: 3771 before, 35 now.
+- Real transforms run at half length (`fftPlan`, `fftScratch`) instead of as a full complex
+  transform, with the plans shared and the buffers owned by each encoder.
+- Every working buffer belongs to the encoder and is reused: `analysisScratch`, `pitchScratch`,
+  `fcbSearchScratch`, `fcbGreedyScratch`, `subframeScratch`.
+- The CELP searches pick their best candidates in one pass (`celpGetMaxiK`) and correlate four
+  lags at a time. The encoder no longer synthesizes a frame that nothing read.
+- `MlowEncoder` repeats the last packet of a silence once coding it changed nothing the encoder
+  remembers (`stillness`). Voice activity detection still runs on every packet.
+- `smplEndHpTail` ends the input filter's ringing under 1e-12. It used to stick at 2e-43 for as
+  long as the silence lasted, and subnormal floats made each silent packet cost 7 to 10 ms, more
+  than ten times a packet of speech. The reference has the same defect. `vuvNrgFloor` does the
+  same for the background energies.
+- Packets: with the old transform put back, ten clips come out byte for byte as before; an
+  eleventh, with exact silence after speech, differs only by the two floors. With the new
+  transform the last bits differ: segmental SNR within 0.05 dB, log spectral distance within
+  0.02 dB and size within 0.2% on nine clips. Silence after speech decodes at -84 dBFS.
+- KAT-verified; live validation with real calls pending.
+
+### meowcaller — the group mixing clock starts with the first mix
+- A call that never mixes participants no longer wakes a goroutine every 10 ms.
+- Unit tests only, also with the race detector.
+
 ### meowcaller — an inbound call answered at once waits for the caller's relay
 - An answered incoming 1:1 call whose caller has announced no relay yet holds its media start
   for the caller's `<relaylatency>`, at most `callerRelayWait` (1.5 s), then picks the relay

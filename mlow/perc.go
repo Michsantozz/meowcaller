@@ -5,8 +5,8 @@ import "math"
 // MLow perceptual-weighting front-end — faithful port of smpl_perc.rs
 // (smpl_perc_wght.c FFT-based perceptual autocorrelation → perceptual LPC
 // response, and smpl_bitrate_controller.c per-subframe pulse budget + importance).
-// The C pffft (ordered real) is replaced by a self-contained mixed-radix complex
-// FFT re-packed into pffft's exact ordered layout, so smth_filt indexes identical
+// The C pffft (ordered real) is replaced by the self-contained mixed-radix real FFT of
+// fft.go, which writes pffft's exact ordered layout, so smth_filt indexes identical
 // bins. PERCW_NFFT = 576 = 2^6 * 3^2 (not a power of two), hence mixed radix.
 //
 // Reuses smplPI (truncated literal), genSinWin/genCosWin, smplSigmoid from the
@@ -121,9 +121,9 @@ func percFiltMa2(x []float32, n int, coef []float32, state *[2]float32, y []floa
 
 // percAc2rcDbl is smpl_ac2rc_dbl: autocorrelation → reflection coeffs (Levinson, f64).
 func percAc2rcDbl(corr []float64, order int, reg float64, rc []float32) {
-	c0 := make([]float64, order+1)
-	c1 := make([]float64, order+1)
-	copy(c0, corr[:order+1])
+	var buf0, buf1 [smplMaxLResp]float64
+	c0, c1 := buf0[:order+1], buf1[:order+1]
+	copy(c0, corr)
 	c0[0] *= 1.0 + reg
 	copy(c1, c0)
 	for i := 0; i < order; i++ {
@@ -154,8 +154,9 @@ func percAc2rcDbl(corr []float64, order int, reg float64, rc []float32) {
 
 // percAc2rc is smpl_ac2rc: float wrapper promoting to double before Levinson.
 func percAc2rc(corr []float32, order int, reg float32, rc []float32) {
-	corrDbl := make([]float64, order+1)
-	for i := 0; i < order+1; i++ {
+	var buf [smplMaxLResp]float64
+	corrDbl := buf[:order+1]
+	for i := range corrDbl {
 		corrDbl[i] = float64(corr[i])
 	}
 	percAc2rcDbl(corrDbl, order, float64(reg), rc)
@@ -176,27 +177,6 @@ func percRc2a(rc []float32, order int, a []float32) {
 			a[k-n] = tmp2 + tmp1*rcTmp
 		}
 		a[k+1] = rcTmp
-	}
-}
-
-// --- inverse real FFT (forward + cfft live in fft.go) ----------------------
-
-// rfftBackwardOrdered: inverse real FFT from the ordered REAL layout, unnormalized.
-func rfftBackwardOrdered(f []float32, time []float32) {
-	n := len(f)
-	spec := make([]cpx, n)
-	spec[0] = cpx{f[0], 0}
-	spec[n/2] = cpx{f[1], 0}
-	for i := 1; i < n/2; i++ {
-		re := f[2*i]
-		im := f[2*i+1]
-		spec[i] = cpx{re, im}
-		spec[n-i] = cpx{re, -im}
-	}
-	tout := make([]cpx, n)
-	cfft(spec, tout, 1.0)
-	for i := 0; i < n; i++ {
-		time[i] = tout[i].re
 	}
 }
 
@@ -264,11 +244,15 @@ func smthFilt(f []float32, smthcoef []float32) {
 	f[0] = f[0] + smthcoef[0]*(f2smth-f[0])
 }
 
-// PercModelState carries the buf history (PERCW_NFFT) across SmplPercModel calls.
+// PercModelState carries the buf history (PERCW_NFFT) across SmplPercModel calls. fft, bufWin and
+// f are its working memory, rewritten on every call.
 type PercModelState struct {
 	buf      [percwNfft]float32
 	smthcoef []float32
 	windows  percWindows
+	fft      *fftScratch
+	bufWin   [percwNfft]float32
+	f        [percwNfft]float32
 }
 
 // NewPercModelState builds the per-bin mel-width smoothing coefficients (smpl_create_perc_model_tables).
@@ -279,12 +263,13 @@ func NewPercModelState() *PercModelState {
 		percWidthPerBin := percMaskSmth * (fsStep*float32(i) + percMelFcHz) / fsStep
 		smthcoef[i] = percWidthPerBin / (percWidthPerBin + 1.0)
 	}
-	return &PercModelState{smthcoef: smthcoef, windows: newPercWindows()}
+	return &PercModelState{smthcoef: smthcoef, windows: newPercWindows(), fft: newFFTScratch(percFFTPlan())}
 }
 
 // SmplPercModel: windowed power spectrum → bidirectional masking smooth → inverse →
-// 1/NFFT scale. Returns the first lenR autocorrelation lags. buf advances as the C.
-func SmplPercModel(state *PercModelState, xsubfr []float32, xsubfrLen int, frameMs int32, isLastSubfr int32, lenR int) []float32 {
+// 1/NFFT scale. Writes the first len(r) autocorrelation lags into r. buf advances as the C.
+func SmplPercModel(state *PercModelState, xsubfr []float32, xsubfrLen int, frameMs int32, isLastSubfr int32, r []float32) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_perc.rs#L870-L917
 	srcOff := xsubfrLen - (winNextWbLongLen - winNextWbLen)
 	keep := percwNfft - xsubfrLen
 	copy(state.buf[0:keep], state.buf[srcOff:srcOff+keep])
@@ -293,11 +278,11 @@ func SmplPercModel(state *PercModelState, xsubfr []float32, xsubfrLen int, frame
 	winlen := winPrevPercLen + int(frameMs)*16 + win3LongLen
 	skipSamples := percwNfft - winlen
 
-	bufWin := make([]float32, percwNfft)
+	bufWin, f := state.bufWin[:], state.f[:]
+	clear(bufWin)
 	smplWindowPerc(&state.windows, state.buf[skipSamples:], bufWin[skipSamples:], winlen, frameMs, isLastSubfr == 0)
 
-	f := make([]float32, percwNfft)
-	rfftForwardOrdered(bufWin, f)
+	rfftForwardOrdered(bufWin, f, state.fft)
 	f[0] = f[0] * f[0]
 	f[1] = f[1] * f[1]
 	for i := 1; i < percwNfft/2; i++ {
@@ -305,26 +290,21 @@ func SmplPercModel(state *PercModelState, xsubfr []float32, xsubfrLen int, frame
 		f[2*i+1] = 0.0
 	}
 	smthFilt(f, state.smthcoef)
-	rfftBackwardOrdered(f, bufWin)
-
-	r := make([]float32, lenR)
-	percScaleVec(bufWin, r, lenR, 1.0/float32(percwNfft))
-	return r
+	rfftBackwardOrdered(f, bufWin, state.fft)
+	percScaleVec(bufWin, r, len(r), 1.0/float32(percwNfft))
 }
 
-// SmplPercAc2a: ma2 (b={pe, 1+pe^2, pe}) on R[1..] then Levinson + rc2a → A[0..percRespLen].
-func SmplPercAc2a(r []float32, lenR int, percEmph float32, percRespLen int, reg float32) []float32 {
-	b := []float32{percEmph, 1.0 + percEmph*percEmph, percEmph}
+// SmplPercAc2a: ma2 (b={pe, 1+pe^2, pe}) on R[1..] then Levinson + rc2a → a, whose length is the
+// response length.
+func SmplPercAc2a(r []float32, percEmph float32, reg float32, a []float32) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_perc.rs#L939-L961
+	percRespLen := len(a)
+	b := [3]float32{percEmph, 1.0 + percEmph*percEmph, percEmph}
 	state := [2]float32{r[0], r[1]}
-	rTmp := make([]float32, smplMaxLResp)
-	percFiltMa2(r[1:], percRespLen, b, &state, rTmp)
-
-	rc := make([]float32, smplMaxLResp)
-	percAc2rc(rTmp, percRespLen-1, reg, rc)
-
-	a := make([]float32, percRespLen)
-	percRc2a(rc, percRespLen-1, a)
-	return a
+	var rTmp, rc [smplMaxLResp]float32
+	percFiltMa2(r[1:], percRespLen, b[:], &state, rTmp[:])
+	percAc2rc(rTmp[:], percRespLen-1, reg, rc[:])
+	percRc2a(rc[:], percRespLen-1, a)
 }
 
 // --- bitrate controller (smpl_bitrate_controller.c) ------------------------

@@ -209,6 +209,8 @@ type PitchEstState struct {
 	PrevPitchCorr float32
 	PrevLagblk    int32
 	PrevLagidx    int32
+
+	work *pitchScratch // built on the first search, not part of the predictor
 }
 
 // ResetCond clears the cross-frame lag-block predictor (smpl_pitch_reset_cond):

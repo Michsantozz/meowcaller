@@ -96,19 +96,34 @@ var celpFcbgVDeltaDcmf = [fcbgVDeltaN]uint8{
 // --- leaf math helpers ------------------------------------------------------
 
 func celpDotProd(a, b []float32, l int) float32 {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L202-L208
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L175-L183
+	a = a[:l]
+	b = b[:len(a)]
 	var r float32
-	for i := 0; i < l; i++ {
-		r += a[i] * b[i]
+	for i, v := range a {
+		r += v * b[i]
 	}
 	return r
 }
 
+// celpDotProd4 is four celpDotProd of a against b0..b3 run side by side. Each sum keeps the order
+// celpDotProd adds in, so the results are the same bits.
+func celpDotProd4(a, b0, b1, b2, b3 []float32) (r0, r1, r2, r3 float32) {
+	b0, b1, b2, b3 = b0[:len(a)], b1[:len(a)], b2[:len(a)], b3[:len(a)]
+	for i, v := range a {
+		r0 += v * b0[i]
+		r1 += v * b1[i]
+		r2 += v * b2[i]
+		r3 += v * b3[i]
+	}
+	return r0, r1, r2, r3
+}
+
 func celpNrg(x []float32, n int) float32 {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L211-L217
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L186-L192
 	var s float32
-	for k := 0; k < n; k++ {
-		s += x[k] * x[k]
+	for _, v := range x[:n] {
+		s += v * v
 	}
 	return s
 }
@@ -121,57 +136,72 @@ func celpReverse(x []float32, l int) {
 }
 
 func celpSubVec(y, z, x []float32, l int) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L243-L247
-	for i := 0; i < l; i++ {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L211-L216
+	x = x[:l]
+	y, z = y[:len(x)], z[:len(x)]
+	for i := range x {
 		x[i] = y[i] - z[i]
 	}
 }
 
 func celpAddVecInplace(y, x []float32, l int) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L251-L255
-	for i := 0; i < l; i++ {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L219-L223
+	x = x[:l]
+	y = y[:len(x)]
+	for i := range x {
 		x[i] += y[i]
 	}
 }
 
 func celpScaleVecInplace(x []float32, l int, g float32) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L266-L270
-	for i := 0; i < l; i++ {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L226-L230
+	x = x[:l]
+	for i := range x {
 		x[i] *= g
 	}
 }
 
 func celpScaleVec(x, y []float32, l int, g float32) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L273-L277
-	for i := 0; i < l; i++ {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L233-L238
+	y = y[:l]
+	x = x[:len(y)]
+	for i := range y {
 		y[i] = x[i] * g
 	}
 }
 
 func celpAddScaleVecInplace(x, y []float32, l int, g float32) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L281-L285
-	for i := 0; i < l; i++ {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L241-L246
+	y = y[:l]
+	x = x[:len(y)]
+	for i := range y {
 		y[i] += g * x[i]
 	}
 }
 
 func celpAddScaleVec(x0, x1, y []float32, l int, g float32) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L289-L293
-	for i := 0; i < l; i++ {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L249-L253
+	y = y[:l]
+	x0, x1 = x0[:len(y)], x1[:len(y)]
+	for i := range y {
 		y[i] = x0[i] + g*x1[i]
 	}
 }
 
 func celpMulVecInplace(x, y []float32, l int) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L296-L300
-	for i := 0; i < l; i++ {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L256-L260
+	y = y[:l]
+	x = x[:len(y)]
+	for i := range y {
 		y[i] *= x[i]
 	}
 }
 
 func celpQ(num, den []float32, l int, q []float32) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L303-L307
-	for i := 0; i < l; i++ {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L263-L267
+	q = q[:l]
+	num, den = num[:len(q)], den[:len(q)]
+	for i := range q {
 		q[i] = (num[i] * num[i]) / den[i]
 	}
 }
@@ -188,6 +218,10 @@ func celpMultSymtoepl2(c []float32, lResp int, x, y []float32, n int) {
 		nn++
 	}
 	length = 2 * lResp
+	for ; nn+4 <= n-lResp; nn += 4 {
+		w := x[nn+1-lResp:]
+		y[nn], y[nn+1], y[nn+2], y[nn+3] = celpDotProd4(c[:length], w, w[1:], w[2:], w[3:])
+	}
 	for nn < n-lResp {
 		y[nn] = celpDotProd(c[0:], x[nn+1-lResp:], length)
 		nn++
@@ -201,46 +235,55 @@ func celpMultSymtoepl2(c []float32, lResp int, x, y []float32, n int) {
 
 // celpFiltAr16: 16th-order AR filter; the 16-sample state sits in y[yBase-16 .. yBase].
 func celpFiltAr16(x []float32, n int, coef []float32, yBase int, y []float32) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L338-L347
-	for nn := 0; nn < n; nn++ {
-		res := x[nn]
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L298-L307
+	c := (*[17]float32)(coef)
+	for nn, res := range x[:n] {
+		h := (*[17]float32)(y[yBase+nn-16:])
 		for i := 0; i < 16; i++ {
-			res -= coef[16-i] * y[yBase+nn-16+i]
+			res -= c[16-i] * h[i]
 		}
-		y[yBase+nn] = res
+		h[16] = res
 	}
 }
 
 // celpFiltMa: MA filter; (coefLen-1) history samples sit before x[xBase]. x != y.
 func celpFiltMa(x []float32, xBase, n int, coef []float32, coefLen int, y []float32) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L350-L370
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L310-L346
+	y = y[:n]
+	x0 := x[xBase:][:len(y)]
 	var i int
 	if coef[0] == 1.0 {
-		for k := 0; k < n; k++ {
-			y[k] = x[xBase+k] + coef[1]*x[xBase+k-1]
+		c1 := coef[1]
+		x1 := x[xBase-1:][:len(y)]
+		for k := range y {
+			y[k] = x0[k] + c1*x1[k]
 		}
 		i = 2
 	} else {
-		for k := 0; k < n; k++ {
-			y[k] = coef[0] * x[xBase+k]
+		c0 := coef[0]
+		for k := range y {
+			y[k] = c0 * x0[k]
 		}
 		i = 1
 	}
-	for i < coefLen {
-		for k := 0; k < n; k++ {
-			y[k] += coef[i] * x[xBase+k-i]
+	for ; i < coefLen; i++ {
+		ci := coef[i]
+		xi := x[xBase-i:][:len(y)]
+		for k := range y {
+			y[k] += ci * xi[k]
 		}
-		i++
 	}
 }
 
 // celpFiltMa9: 9th-order MA; the 9-sample history sits before x[xBase].
 func celpFiltMa9(x []float32, xBase, n int, coef []float32, _ int, y []float32) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L373-L388
-	for nn := 0; nn < n; nn++ {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L348-L363
+	c := (*[10]float32)(coef)
+	for nn := range y[:n] {
+		h := (*[10]float32)(x[xBase+nn-9:])
 		var res float32
 		for i := 0; i < 10; i++ {
-			res += coef[i] * x[xBase+nn-i]
+			res += c[i] * h[9-i]
 		}
 		y[nn] = res
 	}
@@ -273,12 +316,12 @@ func celpCmfToBits(cmf []uint16, cmfLen int, bits []float32) {
 }
 
 func celpGetMaxi(x []float32, xLen int) int {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L430-L440
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L401-L415
 	i := 0
 	mx := x[0]
-	for n := 1; n < xLen; n++ {
-		if x[n] > mx {
-			mx = x[n]
+	for n, v := range x[:xLen] {
+		if v > mx {
+			mx = v
 			i = n
 		}
 	}
@@ -286,15 +329,50 @@ func celpGetMaxi(x []float32, xLen int) int {
 }
 
 func celpGetMaxiK(x []float32, idx []int32, xLen, k int) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L445-L462
-	taken := make([]bool, xLen)
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L417-L451
+	if k == 0 {
+		return
+	}
+	values := x[:xLen]
+	if k == 1 {
+		idx[0] = int32(celpGetMaxi(values, xLen))
+		return
+	}
+	for _, v := range values {
+		if v != v {
+			celpGetMaxiKScan(values, idx, k)
+			return
+		}
+	}
+	limit := min(k, xLen)
+	n := 0
+	for i, v := range values {
+		if n == limit && v <= values[idx[limit-1]] {
+			continue
+		}
+		pos := min(n, limit-1)
+		for pos > 0 && v > values[idx[pos-1]] {
+			idx[pos] = idx[pos-1]
+			pos--
+		}
+		idx[pos] = int32(i)
+		n = min(n+1, limit)
+	}
+	clear(idx[limit:k])
+}
+
+// celpGetMaxiKScan is the repeated selection celpGetMaxiK falls back to when a value is NaN,
+// whose place in the order an insertion cannot express.
+func celpGetMaxiKScan(x []float32, idx []int32, k int) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L453-L473
+	taken := make([]bool, len(x))
 	for kk := 0; kk < k; kk++ {
 		var best float32 = -math.MaxFloat32
 		bi := 0
 		found := false
-		for n := 0; n < xLen; n++ {
-			if !taken[n] && (!found || x[n] > best) {
-				best = x[n]
+		for n, v := range x {
+			if !taken[n] && (!found || v > best) {
+				best = v
 				bi = n
 				found = true
 			}
@@ -446,13 +524,15 @@ func celpSynLtpBasis(lags []float32, nLags int, state []float32, stateLen int, a
 // --- FCB search helpers -----------------------------------------------------
 
 func celpCalcDAbsAndSign(d []float32, l int, dAbs, dSign []float32) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L726-L736
-	for i := 0; i < l; i++ {
-		if d[i] > 0.0 {
-			dAbs[i] = d[i]
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L733-L743
+	d = d[:l]
+	dAbs, dSign = dAbs[:len(d)], dSign[:len(d)]
+	for i, v := range d {
+		if v > 0.0 {
+			dAbs[i] = v
 			dSign[i] = 1.0
 		} else {
-			dAbs[i] = -d[i]
+			dAbs[i] = -v
 			dSign[i] = -1.0
 		}
 	}
@@ -483,9 +563,10 @@ func celpNonZeroRange(col int32, percRespLen, fcbSubfrlen int) (int, int) {
 	return int(lo), int(hi)
 }
 
-// CelpSubframeOut is the per-subframe encode result.
+// CelpSubframeOut is the per-subframe encode result. Pulses[r] holds NPulses[r] pulses. ExcLpc is
+// the encoder's own memory, valid until its next EncodeSubframe.
 type CelpSubframeOut struct {
-	Pulses  [smplCelpMaxRates][]int16
+	Pulses  [smplCelpMaxRates][smplMaxPulsesPerSf]int16
 	NPulses [smplCelpMaxRates]int16
 	AcbIdx  [smplCelpMaxRates]int16
 	GainIdx [smplCelpMaxRates]int16
@@ -509,28 +590,18 @@ type fcb struct {
 }
 
 type fcbState struct {
-	pulsePositions []int32
-	pulseSigns     []float32
-	num            []float32
-	den            []float32
+	pulsePositions [smplMaxSfLen]int32
+	pulseSigns     [smplMaxSfLen]float32
+	num            [smplMaxSfLen]float32
+	den            [smplMaxSfLen]float32
 }
 
-func newFcbState() fcbState {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L715-L724
-	return fcbState{
-		pulsePositions: make([]int32, smplMaxSfLen),
-		pulseSigns:     make([]float32, smplMaxSfLen),
-		num:            make([]float32, smplMaxSfLen),
-		den:            make([]float32, smplMaxSfLen),
-	}
-}
-
-func (s *fcbState) cloneFrom(o *fcbState) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L707-L724
-	copy(s.pulsePositions, o.pulsePositions)
-	copy(s.pulseSigns, o.pulseSigns)
-	copy(s.num, o.num)
-	copy(s.den, o.den)
+func (s *fcbState) cloneFrom(o *fcbState, nPulses, fcbSubfrlen int) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L710-L731
+	copy(s.pulsePositions[:nPulses], o.pulsePositions[:nPulses])
+	copy(s.pulseSigns[:nPulses], o.pulseSigns[:nPulses])
+	copy(s.num[:fcbSubfrlen], o.num[:fcbSubfrlen])
+	copy(s.den[:fcbSubfrlen], o.den[:fcbSubfrlen])
 }
 
 // CelpEncoder is the persistent encode-side CELP state.
@@ -555,6 +626,35 @@ type CelpEncoder struct {
 	impLpcBuf []float32
 	phi       []float32
 	phiFlip   []float32
+
+	fcbGreedy fcbGreedyScratch
+	fcbSearch *fcbSearchScratch
+	sf        subframeScratch
+}
+
+// fcbGreedyScratch is the greedy search's working memory, rewritten over the subframe before use.
+type fcbGreedyScratch struct {
+	dAbs, dSign, num, den, q [smplMaxSfLen]float32
+}
+
+// subframeScratch is EncodeSubframe's working memory. It is zeroed at the start of every call.
+type subframeScratch struct {
+	impLpcRev   [2*smplMaxLResp - 1]float32
+	resLpcPad   [smplMaxSfLen + smplMaxLResp + 1]float32
+	dLpc        [smplMaxSfLen]float32
+	acbBasisPhi [acbgM * smplMaxSfLen]float32
+	zirLpc      [smplMaxSfLen]float32
+	zirTmp      [smplMaxSfLen + smplMaxLResp - 1]float32
+	htZir       [2*smplMaxLResp - 1]float32
+	acbBasis    [acbgM * smplMaxSfLen]float32
+	acb         [smplMaxSfLen]float32
+	dLtp        [smplMaxSfLen]float32
+	wtgtTmp     [smplMaxSfLen + 2*smplMaxLResp - 1]float32
+	wtgt        [smplMaxSfLen + smplMaxLResp]float32
+	excFcb      [smplMaxSfLen]float32
+	excFcbRaw   [smplMaxSfLen]float32
+	excLpc      [smplMaxSfLen]float32
+	lpcResErr   [smplMaxSfLen]float32
 }
 
 // NewCelpEncoder builds the encoder (mirrors CelpEncoder::new).
@@ -592,6 +692,7 @@ func NewCelpEncoder(lowRate bool, percRespLen, fcbSubfrlen, subfrPerPacket int) 
 		impLpcBuf:      make([]float32, smplMaxSfLen+SmplLPCOrder),
 		phi:            make([]float32, smplMaxSfLen),
 		phiFlip:        make([]float32, 2*smplMaxSfLen),
+		fcbSearch:      newFcbSearchScratch(),
 	}
 	return e
 }
@@ -615,10 +716,8 @@ func (e *CelpEncoder) smplFcbSearch(d []float32, wnrgPerPulse *[smplCelpMaxRates
 	*nPulses = [smplCelpMaxRates]int16{}
 
 	var positions [smplMaxPulsesPerSf]int32
-	dAbs := make([]float32, smplMaxSfLen)
-	dSign := make([]float32, smplMaxSfLen)
-	num := make([]float32, smplMaxSfLen)
-	den := make([]float32, smplMaxSfLen)
+	gs := &e.fcbGreedy
+	dAbs, dSign, num, den, q := gs.dAbs[:], gs.dSign[:], gs.num[:], gs.den[:], gs.q[:]
 	phi0 := e.phi[0]
 	celpCalcDAbsAndSign(d, fcbSubfrlen, dAbs, dSign)
 
@@ -668,7 +767,6 @@ func (e *CelpEncoder) smplFcbSearch(d []float32, wnrgPerPulse *[smplCelpMaxRates
 		for i := nz0; i < nz1; i++ {
 			den[i] += 2.0 * sgn * dSign[i] * e.phiFlip[int(colOff)+i]
 		}
-		q := make([]float32, smplMaxSfLen)
 		celpQ(num, den, fcbSubfrlen, q)
 		positions[pulseNr] = int32(celpGetMaxi(q, fcbSubfrlen))
 		pp := int(positions[pulseNr])
@@ -708,34 +806,31 @@ func (e *CelpEncoder) smplFcbSearch(d []float32, wnrgPerPulse *[smplCelpMaxRates
 
 // --- delayed-decision beam FCB search ---------------------------------------
 
+// fcbSearchScratch is owned by the encoder and serves every search. Nothing in it carries over:
+// the sizes are reset at the start of a search and each buffer is written before it is read.
 type fcbSearchScratch struct {
-	fcbStates         [2][]fcbState
+	fcbStates         [2][celpMaxNumsurv]fcbState
 	readIdx           int
 	writeIdx          int
-	fcbs              []fcb
+	fcbs              [celpMaxNumsurv]fcb
 	fcbsSize          int
-	fcbCandidates     []fcb
+	fcbCandidates     [celpMaxNumsurv * celpMaxNumsurv]fcb
 	fcbCandidatesSize int
-	uniqueSgntr       []uint64
+	uniqueSgntr       [celpMaxNumsurv * celpMaxNumsurv]uint64
 	uniqueSgntrSize   int
+	bestFcbState      [smplCelpMaxRates]fcbState
+	dNew              [smplMaxSfLen]float32
+	dAbs              [smplMaxSfLen]float32
+	dSign             [smplMaxSfLen]float32
+	ddDen             [smplMaxSfLen]float32
+	q                 [smplMaxSfLen]float32
 }
 
 func newFcbSearchScratch() *fcbSearchScratch {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L908-L926
-	mk := func() []fcbState {
-		v := make([]fcbState, celpMaxNumsurv)
-		for i := range v {
-			v[i] = newFcbState()
-		}
-		return v
-	}
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L989-L1009
 	return &fcbSearchScratch{
-		fcbStates:     [2][]fcbState{mk(), mk()},
-		readIdx:       0,
-		writeIdx:      1,
-		fcbs:          make([]fcb, celpMaxNumsurv),
-		fcbCandidates: make([]fcb, celpMaxNumsurv*celpMaxNumsurv),
-		uniqueSgntr:   make([]uint64, celpMaxNumsurv*celpMaxNumsurv),
+		readIdx:  0,
+		writeIdx: 1,
 	}
 }
 
@@ -752,119 +847,106 @@ func (sc *fcbSearchScratch) isUnique(sgntr uint64) bool {
 }
 
 func (e *CelpEncoder) addPulse(sc *fcbSearchScratch, fcbIdxIn int, dAbs, dSign []float32, numsurv, idx int, lag int32, pitchSharp float32) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L1071-L1242
-	fcbSubfrlen := e.fcbSubfrlen
-	percRespLen := e.percRespLen
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_celp.rs#L1168-L1367
+	n := e.fcbSubfrlen
+	in := sc.fcbs[fcbIdxIn]
+	np := int(in.nPulses)
+	rd := &sc.fcbStates[sc.readIdx][in.fcbStateIdx]
+	wr := &sc.fcbStates[sc.writeIdx][idx]
+	positions, signs := rd.pulsePositions[:np], rd.pulseSigns[:np]
+	sign2 := 2.0 * in.signNew
 
-	fcbPosNew := sc.fcbs[fcbIdxIn].posNew
-	fcbSignNew := sc.fcbs[fcbIdxIn].signNew
-	fcbNPulses := sc.fcbs[fcbIdxIn].nPulses
-	fcbStateIdx := sc.fcbs[fcbIdxIn].fcbStateIdx
-	fcbSgntrBase := sc.fcbs[fcbIdxIn].sgntr
-
-	ri := sc.readIdx
-	wi := sc.writeIdx
-
-	add := dAbs[fcbPosNew]
-	for i := 0; i < fcbSubfrlen; i++ {
-		sc.fcbStates[wi][idx].num[i] = sc.fcbStates[ri][fcbStateIdx].num[i] + add
-	}
-	for i := 0; i < fcbSubfrlen; i++ {
-		sc.fcbStates[wi][idx].den[i] = sc.fcbStates[ri][fcbStateIdx].den[i]
-	}
+	numW := wr.num[:n]
+	denW, numR, denR := wr.den[:len(numW)], rd.num[:len(numW)], rd.den[:len(numW)]
+	sgn := dSign[:len(numW)]
+	add := dAbs[in.posNew]
 
 	if pitchSharp == 0.0 {
-		nz0, nz1 := celpNonZeroRange(fcbPosNew, percRespLen, fcbSubfrlen)
-		colOff := celpPhiColOffset(fcbPosNew)
+		phi := e.phiFlip[celpPhiColOffset(in.posNew):]
 		var dDen float32
-		for i := 0; i < int(fcbNPulses); i++ {
-			pos := sc.fcbStates[ri][fcbStateIdx].pulsePositions[i]
-			sgn := sc.fcbStates[ri][fcbStateIdx].pulseSigns[i]
-			dDen += e.phiFlip[int(colOff+pos)] * sgn
+		for i, pos := range positions {
+			dDen += phi[pos] * signs[i]
 		}
-		dDen *= 2.0 * fcbSignNew
-		dDen += e.phiFlip[int(colOff+fcbPosNew)]
-		for i := 0; i < fcbSubfrlen; i++ {
-			sc.fcbStates[wi][idx].den[i] += dDen
+		dDen *= sign2
+		dDen += phi[in.posNew]
+		for i := range numW {
+			numW[i] = numR[i] + add
+			denW[i] = denR[i] + dDen
 		}
-		for i := nz0; i < nz1; i++ {
-			sc.fcbStates[wi][idx].den[i] += 2.0 * fcbSignNew * dSign[i] * e.phiFlip[int(colOff)+i]
+		nz0, nz1 := celpNonZeroRange(in.posNew, e.percRespLen, n)
+		if nz0 < nz1 {
+			den := denW[nz0:nz1]
+			s, p := sgn[nz0:nz1][:len(den)], phi[nz0:nz1][:len(den)]
+			for i := range den {
+				den[i] += sign2 * s[i] * p[i]
+			}
 		}
 	} else {
-		var g1 float32
+		end := int32(n)
 		var dDen float32
-		g1 = 1.0
-		for pos := fcbPosNew; pos < int32(fcbSubfrlen); pos += lag {
-			colOff := celpPhiColOffset(pos)
-			for i := 0; i < int(fcbNPulses); i++ {
+		g1 := float32(1.0)
+		for pos := in.posNew; pos < end; pos += lag {
+			phi := e.phiFlip[celpPhiColOffset(pos):]
+			for i, pulsePos := range positions {
 				g2 := g1
-				pulsePos := sc.fcbStates[ri][fcbStateIdx].pulsePositions[i]
-				pulseSgn := sc.fcbStates[ri][fcbStateIdx].pulseSigns[i]
-				for posq := pulsePos; posq < int32(fcbSubfrlen); posq += lag {
-					dDen += g2 * e.phiFlip[int(colOff+posq)] * pulseSgn
+				for posq := pulsePos; posq < end; posq += lag {
+					dDen += g2 * phi[posq] * signs[i]
 					g2 *= pitchSharp
 				}
 			}
 			g1 *= pitchSharp
 		}
-		dDen *= 2.0 * fcbSignNew
+		dDen *= sign2
 		g1 = 1.0
-		for pos1 := fcbPosNew; pos1 < int32(fcbSubfrlen); pos1 += lag {
-			colOff := celpPhiColOffset(pos1)
+		for pos1 := in.posNew; pos1 < end; pos1 += lag {
+			phi := e.phiFlip[celpPhiColOffset(pos1):]
 			g2 := g1
-			for pos2 := fcbPosNew; pos2 < int32(fcbSubfrlen); pos2 += lag {
-				dDen += g2 * e.phiFlip[int(colOff+pos2)]
+			for pos2 := in.posNew; pos2 < end; pos2 += lag {
+				dDen += g2 * phi[pos2]
 				g2 *= pitchSharp
 			}
 			g1 *= pitchSharp
 		}
-		for i := 0; i < fcbSubfrlen; i++ {
-			sc.fcbStates[wi][idx].den[i] += dDen
-		}
-		ddDen := make([]float32, smplMaxSfLen)
+		ddDen := sc.ddDen[:len(numW)]
+		clear(ddDen)
 		g1 = 1.0
-		for pos := fcbPosNew; pos < int32(fcbSubfrlen); pos += lag {
-			nz0, nz1 := celpNonZeroRange(pos, percRespLen, fcbSubfrlen)
-			colOff := celpPhiColOffset(pos)
+		for pos := in.posNew; pos < end; pos += lag {
+			nz0, nz1 := celpNonZeroRange(pos, e.percRespLen, n)
+			phi := e.phiFlip[celpPhiColOffset(pos):]
 			g2 := g1
-			for k := int32(0); k < int32(fcbSubfrlen); k += lag {
-				startI := int32(nz0) - k
-				if startI < 0 {
-					startI = 0
-				}
-				endI := int32(fcbSubfrlen) - k
-				if int32(nz1)-k < endI {
-					endI = int32(nz1) - k
-				}
-				for i := startI; i < endI; i++ {
-					ddDen[i] += g2 * e.phiFlip[int(colOff+i+k)]
+			for k := int32(0); k < end; k += lag {
+				start := max(int32(nz0)-k, 0)
+				stop := min(end-k, int32(nz1)-k)
+				if start < stop {
+					dd := ddDen[start:stop]
+					p := phi[start+k:][:len(dd)]
+					for i := range dd {
+						dd[i] += g2 * p[i]
+					}
 				}
 				g2 *= pitchSharp
 			}
 			g1 *= pitchSharp
 		}
-		for i := 0; i < fcbSubfrlen; i++ {
-			sc.fcbStates[wi][idx].den[i] += 2.0 * fcbSignNew * dSign[i] * ddDen[i]
+		for i := range numW {
+			numW[i] = numR[i] + add
+			denW[i] = denR[i] + dDen + sign2*sgn[i]*ddDen[i]
 		}
 	}
 
-	for i := 0; i < int(fcbNPulses); i++ {
-		sc.fcbStates[wi][idx].pulsePositions[i] = sc.fcbStates[ri][fcbStateIdx].pulsePositions[i]
-		sc.fcbStates[wi][idx].pulseSigns[i] = sc.fcbStates[ri][fcbStateIdx].pulseSigns[i]
-	}
-	sc.fcbStates[wi][idx].pulsePositions[fcbNPulses] = fcbPosNew
-	sc.fcbStates[wi][idx].pulseSigns[fcbNPulses] = fcbSignNew
+	copy(wr.pulsePositions[:np], positions)
+	copy(wr.pulseSigns[:np], signs)
+	wr.pulsePositions[np] = in.posNew
+	wr.pulseSigns[np] = in.signNew
 
-	newNPulses := fcbNPulses + 1
-	q := make([]float32, smplMaxSfLen)
-	celpQ(sc.fcbStates[wi][idx].num, sc.fcbStates[wi][idx].den, fcbSubfrlen, q)
+	q := sc.q[:]
+	celpQ(numW, denW, n, q)
 	var sortIx [celpMaxNumsurv]int32
-	celpGetMaxiK(q, sortIx[:], fcbSubfrlen, numsurv)
-	for i := 0; i < numsurv; i++ {
-		pos := int(sortIx[i])
-		sgntr := fcbSgntrBase + e.sgntrs[pos]
+	celpGetMaxiK(q, sortIx[:], n, numsurv)
+	for _, ix := range sortIx[:numsurv] {
+		sgntr := in.sgntr + e.sgntrs[ix]
 		if sc.isUnique(sgntr) {
-			sc.fcbCandidates[sc.fcbCandidatesSize] = fcb{wnrg: q[pos], nPulses: newNPulses, posNew: int32(pos), signNew: dSign[pos], sgntr: sgntr, fcbStateIdx: idx}
+			sc.fcbCandidates[sc.fcbCandidatesSize] = fcb{wnrg: q[ix], nPulses: in.nPulses + 1, posNew: ix, signNew: sgn[ix], sgntr: sgntr, fcbStateIdx: idx}
 			sc.fcbCandidatesSize++
 			sc.uniqueSgntr[sc.uniqueSgntrSize] = sgntr
 			sc.uniqueSgntrSize++
@@ -876,11 +958,8 @@ func (e *CelpEncoder) smplFcbSearchDeldec(d []float32, pitchSharp float32, lag i
 	pulses *[smplCelpMaxRates][smplMaxPulsesPerSf]int16, nPulses *[smplCelpMaxRates]int16, wnrg, gainFromSearch, fcbWnrg *[smplCelpMaxRates]float32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_celp.rs#L1247-L1494
 	fcbSubfrlen := e.fcbSubfrlen
-	sc := newFcbSearchScratch()
-
-	dNew := make([]float32, smplMaxSfLen)
-	dAbs := make([]float32, smplMaxSfLen)
-	dSign := make([]float32, smplMaxSfLen)
+	sc := e.fcbSearch
+	dNew, dAbs, dSign := sc.dNew[:], sc.dAbs[:], sc.dSign[:]
 	phi0 := e.phi[0]
 
 	if pitchSharp != 0.0 && lag > 0 && lag < int32(fcbSubfrlen) {
@@ -901,7 +980,7 @@ func (e *CelpEncoder) smplFcbSearchDeldec(d []float32, pitchSharp float32, lag i
 	sc.readIdx = 0
 	sc.writeIdx = 1
 	var bestFcb [smplCelpMaxRates]fcb
-	bestFcbState := [smplCelpMaxRates]fcbState{newFcbState(), newFcbState()}
+	bestFcbState := &sc.bestFcbState
 	var nrgThr [smplCelpMaxRates]float32
 
 	{
@@ -938,13 +1017,13 @@ func (e *CelpEncoder) smplFcbSearchDeldec(d []float32, pitchSharp float32, lag i
 	}
 
 	sc.swapRw()
-	q := make([]float32, smplMaxSfLen)
+	q := sc.q[:]
 	{
 		ri := sc.readIdx
 		if pitchSharp == 0.0 {
 			copy(q[:fcbSubfrlen], sc.fcbStates[ri][0].num[:fcbSubfrlen])
 		} else {
-			celpQ(sc.fcbStates[ri][0].num, sc.fcbStates[ri][0].den, fcbSubfrlen, q)
+			celpQ(sc.fcbStates[ri][0].num[:], sc.fcbStates[ri][0].den[:], fcbSubfrlen, q)
 		}
 	}
 
@@ -1053,7 +1132,7 @@ func (e *CelpEncoder) checkIfBetterDeldec(sc *fcbSearchScratch, fromCand bool, i
 	if f.wnrg > *nrgThr {
 		*nrgThr = f.wnrg
 		*bestFcb = *f
-		bestFcbState.cloneFrom(&sc.fcbStates[sc.readIdx][f.fcbStateIdx])
+		bestFcbState.cloneFrom(&sc.fcbStates[sc.readIdx][f.fcbStateIdx], int(f.nPulses), e.fcbSubfrlen)
 	}
 }
 
@@ -1100,9 +1179,7 @@ func (e *CelpEncoder) calcAcbGain(lResp int, acbBasis, dLpc []float32, acbg *acb
 	fcbSubfrlen := e.fcbSubfrlen
 	for m := 0; m < acbgM; m++ {
 		cOff := smplMaxSfLen - lResp + 1
-		tmp := make([]float32, fcbSubfrlen)
-		celpMultSymtoepl2(e.phiFlip[cOff:], lResp, acbBasis[m*fcbSubfrlen:], tmp, fcbSubfrlen)
-		copy(acbg.acbBasisPhi[m*fcbSubfrlen:m*fcbSubfrlen+fcbSubfrlen], tmp)
+		celpMultSymtoepl2(e.phiFlip[cOff:], lResp, acbBasis[m*fcbSubfrlen:], acbg.acbBasisPhi[m*fcbSubfrlen:], fcbSubfrlen)
 		for i := 0; i < acbgM; i++ {
 			acbg.phiAcb[m*acbgM+i] = celpDotProd(acbBasis[i*fcbSubfrlen:], acbg.acbBasisPhi[m*fcbSubfrlen:], fcbSubfrlen)
 		}
@@ -1265,48 +1342,39 @@ func (e *CelpEncoder) EncodeSubframe(resLpc []float32, predcoef *[17]float32, pe
 	celpFiltAr16(percWghtResp, lResp, predcoef[:], SmplLPCOrder, e.impLpcBuf)
 	celpMulVecInplace(e.hanningWin, e.impLpcBuf[SmplLPCOrder:], lResp)
 
-	impLpcRev := make([]float32, 2*smplMaxLResp-1)
+	e.sf = subframeScratch{}
+	sf := &e.sf
+	imp := e.impLpcBuf[SmplLPCOrder : SmplLPCOrder+lResp]
+	impLpcRev := sf.impLpcRev[:]
 	revBase := smplMaxLResp - 1
-	{
-		imp := e.impLpcBuf[SmplLPCOrder:]
-		for i := 0; i < lResp; i++ {
-			impLpcRev[revBase+i] = imp[lResp-i-1]
-		}
+	for i := 0; i < lResp; i++ {
+		impLpcRev[revBase+i] = imp[lResp-i-1]
 	}
-	{
-		imp := append([]float32(nil), e.impLpcBuf[SmplLPCOrder:SmplLPCOrder+lResp]...)
-		phi := make([]float32, smplMaxSfLen)
-		e.percFiltMa(impLpcRev, revBase, lResp, imp, lResp, phi)
-		celpReverse(phi, lResp)
-		for i := lResp; i < fcbSubfrlen; i++ {
-			phi[i] = 0.0
-		}
-		copy(e.phi, phi)
-	}
-	for i := range e.phiFlip {
-		e.phiFlip[i] = 0.0
-	}
+	e.percFiltMa(impLpcRev, revBase, lResp, imp, lResp, e.phi)
+	celpReverse(e.phi, lResp)
+	clear(e.phi[lResp:])
+	clear(e.phiFlip)
 	e.phiFlip[smplMaxSfLen] = e.phi[0]
 	for i := 0; i < lResp+1; i++ {
 		e.phiFlip[smplMaxSfLen-i] = e.phi[i]
 		e.phiFlip[smplMaxSfLen+i] = e.phi[i]
 	}
 
-	resLpcPad := make([]float32, fcbSubfrlen+lResp+1)
+	resLpcPad := sf.resLpcPad[:]
 	copy(resLpcPad[:fcbSubfrlen], resLpc[:fcbSubfrlen])
-	dLpc := make([]float32, smplMaxSfLen)
+	dLpc := sf.dLpc[:]
 	{
 		cOff := smplMaxSfLen - lResp + 1
 		celpMultSymtoepl2(e.phiFlip[cOff:], lResp, resLpcPad, dLpc, fcbSubfrlen)
 	}
 
-	acbg := acbgParams{acbBasisPhi: make([]float32, acbgM*fcbSubfrlen)}
-	zirLpc := make([]float32, smplMaxSfLen)
+	acbg := acbgParams{acbBasisPhi: sf.acbBasisPhi[:]}
+	zirLpc := sf.zirLpc[:]
 
 	if !e.ignoreZir {
-		zirTmp := make([]float32, smplMaxSfLen+smplMaxLResp-1)
+		zirTmp := sf.zirTmp[:]
 		zt := smplMaxLResp - 1
-		htZir := make([]float32, 2*smplMaxLResp-1)
+		htZir := sf.htZir[:]
 		ht := smplMaxLResp - 1
 
 		stateLen := SmplLPCOrder
@@ -1330,10 +1398,7 @@ func (e *CelpEncoder) EncodeSubframe(resLpc []float32, predcoef *[17]float32, pe
 		for i := 0; i < lResp-1; i++ {
 			zirTmp[zt-(lResp-1)+i] = 0.0
 		}
-		{
-			imp := append([]float32(nil), e.impLpcBuf[SmplLPCOrder:SmplLPCOrder+lResp]...)
-			e.percFiltMa(zirTmp, zt, lResp, imp, lResp, htZir[ht:])
-		}
+		e.percFiltMa(zirTmp, zt, lResp, imp, lResp, htZir[ht:])
 		celpReverse(htZir[ht:], lResp)
 
 		if voiced {
@@ -1352,9 +1417,7 @@ func (e *CelpEncoder) EncodeSubframe(resLpc []float32, predcoef *[17]float32, pe
 		}
 	}
 
-	acbBasis := make([]float32, smplMaxSfLen*acbgM)
-	acb := make([]float32, smplMaxSfLen)
-	dLtp := make([]float32, smplMaxSfLen)
+	acbBasis, acb, dLtp := sf.acbBasis[:], sf.acb[:], sf.dLtp[:]
 	acbIdx := [smplCelpMaxRates]int16{-1, -1}
 
 	if voiced {
@@ -1367,19 +1430,15 @@ func (e *CelpEncoder) EncodeSubframe(resLpc []float32, predcoef *[17]float32, pe
 		acbIdx[smplCelpIdxFec] = acbIdx[smplCelpIdxMain]
 	}
 
-	wtgtTmp := make([]float32, smplMaxSfLen+2*smplMaxLResp-1)
+	wtgtTmp, wtgt := sf.wtgtTmp[:], sf.wtgt[:]
 	wt := smplMaxLResp - 1
-	wtgt := make([]float32, smplMaxSfLen+smplMaxLResp)
 	copy(wtgtTmp[wt:wt+fcbSubfrlen], resLpc[:fcbSubfrlen])
 	if voiced {
 		for i := 0; i < fcbSubfrlen; i++ {
 			wtgtTmp[wt+i] += -rateAcbScale * acb[i]
 		}
 	}
-	{
-		imp := append([]float32(nil), e.impLpcBuf[SmplLPCOrder:SmplLPCOrder+lResp]...)
-		e.percFiltMa(wtgtTmp, wt, fcbSubfrlen+lResp, imp, lResp, wtgt)
-	}
+	e.percFiltMa(wtgtTmp, wt, fcbSubfrlen+lResp, imp, lResp, wtgt)
 	for i := 0; i < lResp; i++ {
 		wtgt[i] += zirLpc[i]
 	}
@@ -1416,10 +1475,9 @@ func (e *CelpEncoder) EncodeSubframe(resLpc []float32, predcoef *[17]float32, pe
 
 	gainIdx := [smplCelpMaxRates]int16{-1, -1}
 	var fcbgain float32
-	excFcb := make([]float32, smplMaxSfLen)
+	excFcb, excFcbRaw := sf.excFcb[:], sf.excFcbRaw[:]
 	tbl := getCelpTables()
 	for r := 0; r < smplCelpMaxRates; r++ {
-		excFcbRaw := make([]float32, smplMaxSfLen)
 		celpFcbSynthesize(fcbSubfrlen, pulses[r][:], int(nPulses[r]), excFcbRaw)
 		copy(excFcb[:fcbSubfrlen], excFcbRaw[:fcbSubfrlen])
 		if nPulses[r] > 0 {
@@ -1436,7 +1494,7 @@ func (e *CelpEncoder) EncodeSubframe(resLpc []float32, predcoef *[17]float32, pe
 		}
 	}
 
-	excLpc := make([]float32, fcbSubfrlen)
+	excLpc := sf.excLpc[:fcbSubfrlen]
 	copy(excLpc, excFcb[:fcbSubfrlen])
 	if voiced {
 		var acbGain [acbgM]float32
@@ -1450,7 +1508,7 @@ func (e *CelpEncoder) EncodeSubframe(resLpc []float32, predcoef *[17]float32, pe
 	copy(e.acbState[writeOff:writeOff+fcbSubfrlen], excLpc[:fcbSubfrlen])
 
 	if !e.ignoreZir {
-		lpcResErr := make([]float32, smplMaxSfLen)
+		lpcResErr := sf.lpcResErr[:]
 		celpSubVec(resLpc, excLpc, lpcResErr, fcbSubfrlen)
 		for i := 0; i < SmplLPCOrder; i++ {
 			e.stateWghtBuf[i] = e.stateErrLpcSyn[i]
@@ -1481,19 +1539,8 @@ func (e *CelpEncoder) EncodeSubframe(resLpc []float32, predcoef *[17]float32, pe
 	}
 	e.fcbgain = fcbgain
 
-	nFec := int(nPulses[smplCelpIdxFec])
-	if nFec < 0 {
-		nFec = 0
-	}
-	nMain := int(nPulses[smplCelpIdxMain])
-	if nMain < 0 {
-		nMain = 0
-	}
-	pulsesFec := append([]int16(nil), pulses[smplCelpIdxFec][:nFec]...)
-	pulsesMain := append([]int16(nil), pulses[smplCelpIdxMain][:nMain]...)
-
 	return CelpSubframeOut{
-		Pulses:  [smplCelpMaxRates][]int16{pulsesFec, pulsesMain},
+		Pulses:  pulses,
 		NPulses: nPulses,
 		AcbIdx:  acbIdx,
 		GainIdx: gainIdx,

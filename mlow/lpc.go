@@ -77,28 +77,39 @@ func genCosWin(n int) []float32 {
 	return w
 }
 
+type lpcWindowTables struct {
+	win120ms, win3Short, win3Long []float32
+}
+
+// lpcWindows returns the analysis windows. They depend on constants only and are built once.
+var lpcWindows = sync.OnceValue(func() *lpcWindowTables {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_lpc.rs#L55-L66
+	return &lpcWindowTables{
+		win120ms:  genSinWin(smplLPCWin120msLen),
+		win3Short: genCosWin(smplWin3ShortLen),
+		win3Long:  genCosWin(smplWin3LongLen),
+	}
+})
+
 // smplWindowLPC20 applies the 20 ms LPC analysis window to a raw analysis buffer,
 // producing the windowed buffer the autocorrelation FFT consumes. useLongWin
 // selects the 64-tap vs 32-tap trailing cosine taper.
 func smplWindowLPC20(input *[SmplLPCBufLen]float32, useLongWin bool) [SmplLPCBufLen]float32 {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/674e85164b35ca19115dfebcf605708d15951ee7/wacore/src/voip/mlow/smpl_lpc.rs#L55-L90
-	win1 := genSinWin(smplLPCWin120msLen)
-	var win3 []float32
-	var win3len int
+	wins := lpcWindows()
+	win3 := wins.win3Short
 	if useLongWin {
-		win3, win3len = genCosWin(smplWin3LongLen), smplWin3LongLen
-	} else {
-		win3, win3len = genCosWin(smplWin3ShortLen), smplWin3ShortLen
+		win3 = wins.win3Long
 	}
 	var out [SmplLPCBufLen]float32
-	for i := 0; i < smplLPCWin120msLen; i++ {
-		out[i] = input[i] * win1[i]
+	for i, w := range wins.win120ms {
+		out[i] = input[i] * w
 	}
 	mid := SmplLPCBufLen - smplLPCWin120msLen - smplWin3LongLen
 	copy(out[smplLPCWin120msLen:smplLPCWin120msLen+mid], input[smplLPCWin120msLen:smplLPCWin120msLen+mid])
 	base := SmplLPCBufLen - smplWin3LongLen
-	for i := 0; i < win3len; i++ {
-		out[base+i] = input[base+i] * win3[i]
+	for i, w := range win3 {
+		out[base+i] = input[base+i] * w
 	}
 	if !useLongWin {
 		for s := base + smplWin3ShortLen; s < base+smplWin3LongLen; s++ {
@@ -205,11 +216,11 @@ func bruteDct(t *dctTables, f2 []float64, order int, r []float64) {
 // with C0[0] *= (1+reg). Each rc[k] is truncated to f32, matching the reference.
 func ac2rcDbl(corr []float64, order int, reg float32, rc []float32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/674e85164b35ca19115dfebcf605708d15951ee7/wacore/src/voip/mlow/smpl_lpc.rs#L190-L220
-	c0 := make([]float64, order+1)
-	c1 := make([]float64, order+1)
-	copy(c0, corr[:order+1])
+	var buf0, buf1 [SmplLPCOrder + 1]float64
+	c0, c1 := buf0[:order+1], buf1[:order+1]
+	copy(c0, corr)
 	c0[0] *= float64(1.0 + reg)
-	copy(c1, c0[:order+1])
+	copy(c1, c0)
 	for i := 0; i < order; i++ {
 		rc[i] = 0
 	}
@@ -268,12 +279,12 @@ func bweExpand(a []float32, order int, bwe float32) {
 // smplLPCAnalyzeWithF2 runs the full LPC analysis over a windowed buffer: returns
 // the post-bandwidth-expansion monic LPC A[0..16] (A[0]=1) and the power spectrum
 // F2[0..256] that the pitch and signal-mode paths consume.
-func smplLPCAnalyzeWithF2(windowed *[SmplLPCBufLen]float32) ([SmplLPCOrder + 1]float32, [SmplFLen]float32) {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/674e85164b35ca19115dfebcf605708d15951ee7/wacore/src/voip/mlow/smpl_lpc.rs#L255-L283
+func smplLPCAnalyzeWithF2(windowed *[SmplLPCBufLen]float32, fft *fftScratch) ([SmplLPCOrder + 1]float32, [SmplFLen]float32) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_lpc.rs#L282-L318
 	var xbuf [SmplLPCNFFT]float32
 	copy(xbuf[:SmplLPCBufLen], windowed[:])
 	var f [SmplLPCNFFT]float32
-	rfftForwardOrdered(xbuf[:], f[:])
+	rfftForwardOrdered(xbuf[:], f[:], fft)
 
 	var f2 [SmplFLen]float32
 	f2[0] = f[0] * f[0]
@@ -281,14 +292,14 @@ func smplLPCAnalyzeWithF2(windowed *[SmplLPCBufLen]float32) ([SmplLPCOrder + 1]f
 	for i := 1; i < SmplLPCNFFT/2; i++ {
 		f2[i] = f[2*i]*f[2*i] + f[2*i+1]*f[2*i+1]
 	}
-	f2d := make([]float64, SmplFLen)
-	for i := 0; i < SmplFLen; i++ {
-		f2d[i] = float64(f2[i])
+	var f2d [SmplFLen]float64
+	for i, v := range f2 {
+		f2d[i] = float64(v)
 	}
 
 	tables := lpcDctTables()
 	var r [SmplLPCOrder + 1]float64
-	bruteDct(tables, f2d, SmplLPCOrder, r[:])
+	bruteDct(tables, f2d[:], SmplLPCOrder, r[:])
 
 	var rc [SmplLPCOrder]float32
 	ac2rcDbl(r[:], SmplLPCOrder, smplLPCReg, rc[:])
@@ -358,6 +369,33 @@ func lpcStabilize(a []float32) {
 		if lpcIsStable(a) {
 			return
 		}
+	}
+}
+
+// smplFirMonic16 writes y[n] = x[n] + sum over j=1..16 of c[j]*x[n-j]. xs carries the 16 history
+// samples before x[0]. Four outputs run side by side, each summed in the same tap order.
+func smplFirMonic16(c *[SmplLPCOrder + 1]float32, xs, y []float32) {
+	n := 0
+	for ; n+4 <= len(y); n += 4 {
+		h := (*[SmplLPCOrder + 4]float32)(xs[n:])
+		r0, r1, r2, r3 := h[16], h[17], h[18], h[19]
+		for j := 1; j <= SmplLPCOrder; j++ {
+			cj := c[j]
+			r0 += cj * h[16-j]
+			r1 += cj * h[17-j]
+			r2 += cj * h[18-j]
+			r3 += cj * h[19-j]
+		}
+		o := (*[4]float32)(y[n:])
+		o[0], o[1], o[2], o[3] = r0, r1, r2, r3
+	}
+	for ; n < len(y); n++ {
+		h := (*[SmplLPCOrder + 1]float32)(xs[n:])
+		r := h[16]
+		for j := 1; j <= SmplLPCOrder; j++ {
+			r += c[j] * h[16-j]
+		}
+		y[n] = r
 	}
 }
 

@@ -6,8 +6,7 @@ import "math"
 // PCM → SmplFrameParams. Per internal frame: LPC front-end (window → FFT-autocorr →
 // A/NLSF) → bit-exact LSF quantizer → perceptual model + multi-stage pitch estimator
 // + voicing classifier → CELP excitation encode → candidate selection (voiced LTP /
-// unvoiced nrgres / silent), committed to a shadow synth for warm history, advancing
-// the entropy predictor mirror. Validated end-to-end by the tone round-trip.
+// unvoiced nrgres / silent), advancing the entropy predictor mirror. Validated end-to-end by the tone round-trip.
 
 const (
 	smplLpcHistLen           = 144 // C lpc_buf_mem
@@ -31,117 +30,179 @@ const (
 	smplPitchPercRespLen          = 17
 	smplPitchLagMax               = 320
 	smplPitchLookaheadLen         = 7
-	smplVoicedNormGain    float64 = 1.0
+
+	smplPacketLen = 3 * SmplIntfLen // 960
+	// smplResLead is the history the LPC residual reads before a packet's first sample.
+	smplResLead = SmplOrder + smplWinnextWbLen
 )
 
 // SmplEncoderState is the cross-frame analysis history (only the LPC-analysis input
 // history + the persistent sub-models persist; the decoder rebuilds synth per frame).
 type SmplEncoderState struct {
-	hist        []float64
+	hist        [smplResLead]float64
 	hpMA, hpAR  [3]float32
 	hpSet       bool
 	hpState     [4]float32
 	celp        *CelpEncoder
 	perc        *PercModelState
-	percPrev    []float32
+	percPrev    [smplPercRLen]float32
 	bitrate     *BitrateController
-	lpcHist     []float32
-	prevLsfq    []float32
+	lpcHist     [smplLpcHistLen]float32
+	prevLsfq    [SmplLPCOrder]float32
+	hasPrevLsfq bool
 	prevVoiced  bool
 	vad         *SmplVadState
 	vuv         VuvMode
-	hpPitchHist []float32
-	ltpBuf      []float32
+	hpPitchHist [smplPitchLagMax]float32
+	ltpBuf      [MaxLTPBufLen]float32
 	pitchEst    PitchEstState
+	lpcFFT      *fftScratch
+	work        analysisScratch
 }
 
-func unvoicedPitch() SmplPitchSynth { return SmplPitchSynth{} }
+// encoderMemory is everything the encoder carries from one packet to the next except the voice
+// activity detector, which has its own clock.
+type encoderMemory struct {
+	hist        [smplResLead]float64
+	hpState     [4]float32
+	percBuf     [percwNfft]float32
+	percPrev    [smplPercRLen]float32
+	bitrate     BitrateController
+	lpcHist     [smplLpcHistLen]float32
+	prevLsfq    [SmplLPCOrder]float32
+	hasPrevLsfq bool
+	prevVoiced  bool
+	vuv         VuvMode
+	hpPitchHist [smplPitchLagMax]float32
+	ltpBuf      [MaxLTPBufLen]float32
+	pitchEst    PitchEstState
 
-type candidate struct {
-	ip       SmplInternalParams
-	stage1   int32
-	grid     int32
-	qsym     [16]int32
-	pulseVec []int32
-	gainQ    [4]int32
-	pitch    SmplPitchSynth
-	silent   bool
+	celpWght       [smplMaxSfLen + SmplLPCOrder]float32
+	celpErrLpcSyn  [SmplLPCOrder]float32
+	celpAcb        [celpMaxPitchLag + smplMaxSfLen + celpLtpInterpolDelay]float32
+	celpPrevAcbIdx [smplCelpMaxRates]int32
+	celpPrevFcbIdx [smplCelpMaxRates]int32
+	celpSubfrCnt   int32
+	celpFcbgain    float32
+}
+
+// smplHpTailFloor is about 150 dB below the smallest step of 16-bit audio.
+const smplHpTailFloor float32 = 1e-12
+
+// smplEndHpTail ends the high-pass filter's ringing once it is under smplHpTailFloor. Left alone
+// it never reaches zero: it sticks at 2e-43, and every later stage then works on subnormal floats,
+// which take the processor some fifteen times longer, for as long as the input stays silent.
+// The reference has no such step, so only packets that follow the start of exact silence differ.
+func smplEndHpTail(hp []float32, state *[4]float32) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/162a04aa152007cdb9f7fe817dfd8aa6381cc9d2/wacore/src/voip/mlow/smpl_harmcomb.rs#L220-L237
+	n := len(hp)
+	for n > 0 && hp[n-1] < smplHpTailFloor && hp[n-1] > -smplHpTailFloor {
+		n--
+	}
+	if len(hp)-n < 2 {
+		return
+	}
+	clear(hp[n:])
+	state[2], state[3] = 0, 0
+}
+
+// memory copies the encoder's memory into m. It may only be called after a packet was analyzed.
+func (es *SmplEncoderState) memory(m *encoderMemory) {
+	*m = encoderMemory{
+		hist: es.hist, hpState: es.hpState, percBuf: es.perc.buf, percPrev: es.percPrev,
+		bitrate: *es.bitrate, lpcHist: es.lpcHist, prevLsfq: es.prevLsfq, hasPrevLsfq: es.hasPrevLsfq,
+		prevVoiced: es.prevVoiced, vuv: es.vuv, hpPitchHist: es.hpPitchHist, ltpBuf: es.ltpBuf,
+		pitchEst:       es.pitchEst,
+		celpErrLpcSyn:  es.celp.stateErrLpcSyn,
+		celpPrevAcbIdx: es.celp.prevAcbIdx, celpPrevFcbIdx: es.celp.prevFcbIdx,
+		celpSubfrCnt: es.celp.subfrCnt, celpFcbgain: es.celp.fcbgain,
+	}
+	copy(m.celpWght[:], es.celp.stateWghtBuf)
+	copy(m.celpAcb[:], es.celp.acbState)
+}
+
+// analysisScratch holds one packet's working signals. Every array is rewritten in full before it
+// is read, so nothing in it carries over between packets.
+type analysisScratch struct {
+	pcmI16 [smplPacketLen]int16
+	// hpSig is the high-passed input: the pitch history, the packet, and zeros past its end.
+	hpSig [smplPitchLagMax + smplPacketLen + smplWinnextWbLen]float32
+	x     [SmplOrder + smplPacketLen]float64
+	xn    [smplResLead + smplPacketLen]float32
+	lpcIn [smplLpcHistLen + smplPacketLen + smplWinnextWbLen]float32
 }
 
 // celpFrameCtx is the borrowed CELP/perceptual state for one internal frame.
 type celpFrameCtx struct {
 	celp               *CelpEncoder
 	perc               *PercModelState
-	percPrev           *[]float32
+	percPrev           *[smplPercRLen]float32
 	bitrate            *BitrateController
-	hpN                []float32
+	hpSig              []float32
 	intf               int
 	spActProb          float32
 	codedAsActiveVoice bool
 	f2                 [SmplFLen]float32
 	voicingStrength    float32
 	vuv                *VuvMode
-	hpPitchHist        []float32
-	ltpBuf             *[]float32
+	ltpBuf             *[MaxLTPBufLen]float32
 	pitchEst           *PitchEstState
-	percCorrs          [][]float32
-	blockLags          [SmplSubfrCount][2]float32
+	percCorrs          [SmplSubfrCount][smplPercRLen]float32
 }
 
 type frontEndLsf struct {
 	a          [SmplLPCOrder + 1]float32
 	nlsf       [SmplLPCOrder]float32
-	prevLsfq   []float32
+	prevLsfq   []float32 // empty before the first coded frame
 	prevVoiced bool
 	intf       int
 }
 
-// smplAnalyzeFrameSt turns one 60 ms PCM frame (960 f32 @16 kHz, ~[-1,1]) into params.
-func smplAnalyzeFrameSt(es *SmplEncoderState, pcm []float32) SmplFrameParams {
+// smplVoiceActivity runs the packet's voice activity detection, which advances on every packet.
+func smplVoiceActivity(es *SmplEncoderState, pcm *[smplPacketLen]float32) VadPacketResult {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L857-L1046
-	need := SmplIntfLen * 3
-	if len(pcm) < need {
-		o := make([]float32, need)
-		copy(o, pcm)
-		pcm = o
-	}
-	synthT := LoadSmplSynthTables()
-
-	pcmI16 := make([]int16, need)
-	for i := 0; i < need; i++ {
-		v := math.Round(float64(pcm[i] * 32768.0))
+	w := &es.work
+	for i, s := range pcm {
+		v := math.Round(float64(s * 32768.0))
 		if v > 32767 {
 			v = 32767
 		}
 		if v < -32768 {
 			v = -32768
 		}
-		pcmI16[i] = int16(v)
+		w.pcmI16[i] = int16(v)
 	}
 	if es.vad == nil {
 		es.vad = NewSmplVadState()
 	}
-	vad := es.vad.ProcessPacket(pcmI16, SmplIntfLen)
+	return es.vad.ProcessPacket(w.pcmI16[:], SmplIntfLen)
+}
+
+// smplAnalyzeFrameSt turns one 60 ms PCM frame (960 f32 @16 kHz, ~[-1,1]) into params.
+func smplAnalyzeFrameSt(es *SmplEncoderState, pcm *[smplPacketLen]float32, vad VadPacketResult) SmplFrameParams {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L857-L1046
+	const need = smplPacketLen
+	w := &es.work
 	spActProb := vad.VadResults
 	codedAsActiveVoice := vad.CodedAsActiveVoice
+	synthT := LoadSmplSynthTables()
 
 	if !es.hpSet {
 		es.hpMA, es.hpAR = SmplGetHpCoefs(smplEncHpFcornerHz)
 		es.hpSet = true
 	}
-	pcmIn := append([]float32(nil), pcm[:need]...)
-	hp := make([]float32, need)
-	SmplFiltArma2(pcmIn, need, es.hpMA, es.hpAR, &es.hpState, hp)
+	copy(w.hpSig[:smplPitchLagMax], es.hpPitchHist[:])
+	hp := w.hpSig[smplPitchLagMax:][:need]
+	SmplFiltArma2(pcm[:], need, es.hpMA, es.hpAR, &es.hpState, hp)
+	smplEndHpTail(hp, &es.hpState)
+	copy(es.hpPitchHist[:], hp[need-smplPitchLagMax:])
 
-	x := make([]float64, SmplOrder+need)
-	if len(es.hist) >= SmplOrder {
-		copy(x[:SmplOrder], es.hist[len(es.hist)-SmplOrder:])
-	}
-	for i := 0; i < need; i++ {
-		x[SmplOrder+i] = float64(hp[i]) * 32768.0
+	x := w.x[:]
+	copy(x[:SmplOrder], es.hist[len(es.hist)-SmplOrder:])
+	for i, v := range hp {
+		x[SmplOrder+i] = float64(v) * 32768.0
 	}
 
-	shadow := NewSmplFrameSynth()
 	var prevNlsf []float32
 	var lstate SmplLsfState
 
@@ -154,50 +215,35 @@ func smplAnalyzeFrameSt(es *SmplEncoderState, pcm []float32) SmplFrameParams {
 	if es.bitrate == nil {
 		es.bitrate = NewBitrateController()
 	}
-	if len(es.percPrev) != smplPercRLen {
-		es.percPrev = make([]float32, smplPercRLen)
+	if es.lpcFFT == nil {
+		es.lpcFFT = newFFTScratch(lpcFFTPlan())
 	}
 
-	resLead := SmplOrder + smplWinnextWbLen
-	xn := make([]float32, resLead+need)
-	if len(es.hist) >= resLead {
-		for i := 0; i < resLead; i++ {
-			xn[i] = float32(es.hist[len(es.hist)-resLead+i] / 32768.0)
-		}
+	xn := w.xn[:]
+	for i, v := range es.hist {
+		xn[i] = float32(v / 32768.0)
 	}
-	copy(xn[resLead:resLead+need], hp[:need])
+	copy(xn[smplResLead:], hp)
 
-	hpFull := make([]float32, smplLpcHistLen+need+smplWinnextWbLen)
-	if len(es.lpcHist) == smplLpcHistLen {
-		copy(hpFull[:smplLpcHistLen], es.lpcHist)
+	copy(w.lpcIn[:smplLpcHistLen], es.lpcHist[:])
+	copy(w.lpcIn[smplLpcHistLen:], hp)
+
+	var prevLsfq []float32
+	if es.hasPrevLsfq {
+		prevLsfq = es.prevLsfq[:]
 	}
-	copy(hpFull[smplLpcHistLen:smplLpcHistLen+need], hp[:need])
-
-	hpPitchHist := make([]float32, smplPitchLagMax)
-	if len(es.hpPitchHist) == smplPitchLagMax {
-		copy(hpPitchHist, es.hpPitchHist)
-	}
-	es.hpPitchHist = append([]float32(nil), hp[need-smplPitchLagMax:need]...)
-
-	if len(es.ltpBuf) != MaxLTPBufLen {
-		es.ltpBuf = make([]float32, MaxLTPBufLen)
-	}
-
-	prevLsfq := append([]float32(nil), es.prevLsfq...)
 	prevVoiced := es.prevVoiced
 
 	var internal [3]SmplInternalParams
 	for f := 0; f < 3; f++ {
 		base := SmplOrder + f*SmplIntfLen
 		win := x[base-SmplOrder : base+SmplIntfLen]
-		nbase := resLead + f*SmplIntfLen
-		winN := xn[nbase-resLead : nbase+SmplIntfLen]
+		nbase := smplResLead + f*SmplIntfLen
+		winN := xn[nbase-smplResLead : nbase+SmplIntfLen]
 
 		lpcStart := smplLpcHistLen - smplLpcPre + f*SmplIntfLen
-		var lpcbuf [SmplLPCBufLen]float32
-		copy(lpcbuf[:], hpFull[lpcStart:lpcStart+SmplLPCBufLen])
-		windowed := smplWindowLPC20(&lpcbuf, f < 2)
-		a, f2 := smplLPCAnalyzeWithF2(&windowed)
+		windowed := smplWindowLPC20((*[SmplLPCBufLen]float32)(w.lpcIn[lpcStart:]), f < 2)
+		a, f2 := smplLPCAnalyzeWithF2(&windowed, es.lpcFFT)
 		nlsf := smplA2NLSF16(a[:])
 
 		cs := celpFrameCtx{
@@ -205,23 +251,18 @@ func smplAnalyzeFrameSt(es *SmplEncoderState, pcm []float32) SmplFrameParams {
 			perc:               es.perc,
 			percPrev:           &es.percPrev,
 			bitrate:            es.bitrate,
-			hpN:                hp,
+			hpSig:              w.hpSig[:],
 			intf:               f,
 			spActProb:          spActProb[f],
 			codedAsActiveVoice: codedAsActiveVoice,
 			f2:                 f2,
 			vuv:                &es.vuv,
-			hpPitchHist:        hpPitchHist,
 			ltpBuf:             &es.ltpBuf,
 			pitchEst:           &es.pitchEst,
 		}
-		var feA [SmplLPCOrder + 1]float32
-		copy(feA[:], a[:])
-		var feNlsf [SmplLPCOrder]float32
-		copy(feNlsf[:], nlsf[:])
-		fe := frontEndLsf{a: feA, nlsf: feNlsf, prevLsfq: prevLsfq, prevVoiced: prevVoiced, intf: f}
+		fe := frontEndLsf{a: a, nlsf: nlsf, prevLsfq: prevLsfq, prevVoiced: prevVoiced, intf: f}
 
-		ip, nlsfOut, voicedOut := smplAnalyzeInternal(synthT, shadow, &lstate, f, win, winN, prevNlsf, &fe, &cs)
+		ip, nlsfOut, voicedOut := smplAnalyzeInternal(synthT, &lstate, f, win, winN, prevNlsf, &fe, &cs)
 		prevNlsf = nlsfOut
 		prevLsfq = nlsfOut
 		prevVoiced = voicedOut
@@ -231,15 +272,17 @@ func smplAnalyzeFrameSt(es *SmplEncoderState, pcm []float32) SmplFrameParams {
 		}
 	}
 
-	es.hist = append([]float64(nil), x[len(x)-(SmplOrder+smplWinnextWbLen):]...)
-	es.lpcHist = append([]float32(nil), hp[need-smplLpcHistLen:need]...)
-	es.prevLsfq = prevLsfq
+	copy(es.hist[:], x[len(x)-smplResLead:])
+	copy(es.lpcHist[:], hp[need-smplLpcHistLen:])
+	copy(es.prevLsfq[:], prevLsfq)
+	es.hasPrevLsfq = true
 	es.prevVoiced = prevVoiced
 	return SmplFrameParams{TOC: 0x50, Config: 0, Internal: internal}
 }
 
-// quantize runs the bit-exact LSF quantizer + the C cond-coding condition.
-func (fe *frontEndLsf) quantize(synthT *SmplSynthTables, voiced int, prevNlsf []float32) (int32, [16]int32, []float32, [17]float32) {
+// quantize runs the bit-exact LSF quantizer + the C cond-coding condition. It returns the symbols
+// and the NLSF the decoder will rebuild from them.
+func (fe *frontEndLsf) quantize(synthT *SmplSynthTables, voiced int, prevNlsf []float32) (int32, [16]int32, []float32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1065-L1105
 	cond := (fe.prevVoiced == (voiced != 0)) && fe.intf > 0
 	var res LsfQuantResult
@@ -252,55 +295,37 @@ func (fe *frontEndLsf) quantize(synthT *SmplSynthTables, voiced int, prevNlsf []
 	var stage2 [16]int32
 	copy(stage2[:], res.Qi[1:1+SmplLPCOrder])
 	committed := SmplReconstructNLSF(synthT, voiced, 0, int(grid), &stage2, prevNlsf)
-	aVq := SmplNLSF2A(committed)
-	var predcoef [17]float32
-	for i := 0; i < 17 && i < len(aVq); i++ {
-		predcoef[i] = aVq[i]
-	}
-	predcoef[0] = 1.0
-	return grid, stage2, committed, predcoef
+	return grid, stage2, committed
 }
 
-func commitCandidate(synthT *SmplSynthTables, st *SmplFrameSynth, cand *candidate, prevNlsf []float32) []float32 {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1108-L1151
-	if cand.silent {
-		nlsf := SmplReconstructNLSF(synthT, 0, 0, int(cand.ip.Lsf.Grid), &cand.ip.Lsf.Stage2, prevNlsf)
-		pulseVec := make([]int32, SmplIntfLen)
-		var st2 [16]int32 = cand.ip.Lsf.Stage2
-		SynthInternalFrame(synthT, st, 0, 0, int(cand.ip.Lsf.Grid), &st2, prevNlsf, pulseVec, &cand.gainQ, &cand.pitch)
-		return nlsf
-	}
-	var qsym [16]int32 = cand.qsym
-	_, nlsf := SynthInternalFrame(synthT, st, int(cand.stage1), 0, int(cand.grid), &qsym, prevNlsf, cand.pulseVec, &cand.gainQ, &cand.pitch)
-	return nlsf
-}
-
-func smplUnvoicedCandidate(synthT *SmplSynthTables, _ *SmplFrameSynth, win []float64, winN []float32, prevNlsf []float32, fe *frontEndLsf, cs *celpFrameCtx) candidate {
+func smplUnvoicedCandidate(synthT *SmplSynthTables, win []float64, winN []float32, prevNlsf []float32, fe *frontEndLsf, cs *celpFrameCtx) (SmplInternalParams, []float32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1153-L1273
 	frame := win[SmplOrder:]
-	r0 := smplAutocorr(frame, 0)[0]
+	var r0 float64
+	for _, v := range frame {
+		r0 += v * v
+	}
 	if r0 <= 0.0 {
 		var flat [SmplSubfrCount][17]float32
 		for sf := range flat {
 			flat[sf][0] = 1.0
 		}
-		percCorrs := cs.percCorrs
-		runCelpSubframes(cs, &flat, make([]float32, SmplIntfLen), &[SmplSubfrCount][2]float32{}, percCorrs, SmplPercEmphUV, 0)
-		return smplSilentInternal(synthT)
+		runCelpSubframes(cs, &flat, &[SmplIntfLen]float32{}, &[SmplSubfrCount][2]float32{}, SmplPercEmphUV, 0)
+		ip := smplSilentInternal(synthT)
+		return ip, SmplReconstructNLSF(synthT, 0, 0, int(ip.Lsf.Grid), &ip.Lsf.Stage2, prevNlsf)
 	}
 
-	bgrid, bsym, brec, _ := fe.quantize(synthT, 0, prevNlsf)
+	bgrid, bsym, brec := fe.quantize(synthT, 0, prevNlsf)
 	predcoefs, resLpc, interpolIdx := smplLsfInterpolSearch(brec, fe.prevLsfq, winN)
 
-	percCorrs := cs.percCorrs
-	celpOut := runCelpSubframes(cs, &predcoefs, resLpc, &[SmplSubfrCount][2]float32{}, percCorrs, SmplPercEmphUV, 0)
+	celpOut := runCelpSubframes(cs, &predcoefs, &resLpc, &[SmplSubfrCount][2]float32{}, SmplPercEmphUV, 0)
 
-	pulseVec := make([]int32, SmplIntfLen)
+	var pulseVec [SmplIntfLen]int32
 	var fcbgIdx [4]int32
 	const main = 1
 	for sf := 0; sf < SmplSubfrCount; sf++ {
 		out := &celpOut[sf]
-		for _, v := range out.Pulses[main] {
+		for _, v := range out.Pulses[main][:out.NPulses[main]] {
 			sign := int32(1) + 2*(int32(v)>>15)
 			pos := int32(v)*sign - 1
 			if pos >= 0 && pos < int32(SmplSubfrLen) {
@@ -322,9 +347,8 @@ func smplUnvoicedCandidate(synthT *SmplSynthTables, _ *SmplFrameSynth, win []flo
 	nq := QuantNrgRes4(&nrgres)
 	gm := nq.FrameQi
 	gd := nq.ShapeQi
-	gainQ := nq.DbqQ14
 
-	pp := smplBuildPulseParams(pulseVec)
+	pp := smplBuildPulseParams(&pulseVec)
 	gains := SmplGainParams{GainMain: gm, GainDelta: gd, NrgRes: [4]int32{-1, -1, -1, -1}}
 	for sf := 0; sf < 4; sf++ {
 		if pp.Subfr[sf] > 0 {
@@ -334,27 +358,19 @@ func smplUnvoicedCandidate(synthT *SmplSynthTables, _ *SmplFrameSynth, win []flo
 		}
 	}
 
-	return candidate{
-		ip: SmplInternalParams{
-			Lsf:    SmplLsfParams{Stage1: 0, Grid: bgrid, Stage2: bsym, Extra: interpolIdx},
-			Pulses: pp,
-			Gains:  gains,
-		},
-		stage1:   0,
-		grid:     bgrid,
-		qsym:     bsym,
-		pulseVec: pulseVec,
-		gainQ:    gainQ,
-		pitch:    unvoicedPitch(),
-	}
+	return SmplInternalParams{
+		Lsf:    SmplLsfParams{Stage1: 0, Grid: bgrid, Stage2: bsym, Extra: interpolIdx},
+		Pulses: pp,
+		Gains:  gains,
+	}, brec
 }
 
-func runCelpSubframes(cs *celpFrameCtx, predcoefs *[SmplSubfrCount][17]float32, resLpc []float32, blockLags *[SmplSubfrCount][2]float32, percCorrs [][]float32, emph [2]float32, voiced int32) []CelpSubframeOut {
+func runCelpSubframes(cs *celpFrameCtx, predcoefs *[SmplSubfrCount][17]float32, resLpc *[SmplIntfLen]float32, blockLags *[SmplSubfrCount][2]float32, emph [2]float32, voiced int32) [SmplSubfrCount]CelpSubframeOut {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1279-L1359
-	percWght := percCorrsToWght(percCorrs, emph, smplCelpPercRespLen)
-	outs := make([]CelpSubframeOut, 0, SmplSubfrCount)
+	percWght := percCorrsToWght(&cs.percCorrs, emph, smplCelpPercRespLen)
+	var outs [SmplSubfrCount]CelpSubframeOut
 
-	wnrgs := make([]float32, SmplSubfrCount)
+	var wnrgs [SmplSubfrCount]float32
 	for sf := 0; sf < SmplSubfrCount; sf++ {
 		res := resLpc[sf*SmplSubfrLen : (sf+1)*SmplSubfrLen]
 		const scale = 32768.0
@@ -381,90 +397,68 @@ func runCelpSubframes(cs *celpFrameCtx, predcoefs *[SmplSubfrCount][17]float32, 
 			nonflatness = 0.0
 		}
 		maxPulses, importance := cs.bitrate.control(&enc, 0, boolToInt(cs.codedAsActiveVoice), cs.spActProb, nonflatness, cs.voicingStrength, voiced, wnrg, wnrgNext, 0, 320, 80)
-		numsurv := make([]int16, smplMaxPulsesPerSf)
+		var numsurv [smplMaxPulsesPerSf]int16
 		for i := range numsurv {
 			numsurv[i] = 1
 		}
 		totSurv := int32(1000 * (smplFcbTotSurv20msMax * smplCelpFcbSubfrlen) / (20 * 16000))
-		smplDistributeFcbSurv(numsurv, int32(maxPulses[1]), totSurv)
+		smplDistributeFcbSurv(numsurv[:], int32(maxPulses[1]), totSurv)
 
-		lags := []float32{blockLags[sf][0], blockLags[sf][1], blockLags[sf][1]}
+		lags := [3]float32{blockLags[sf][0], blockLags[sf][1], blockLags[sf][1]}
 		res := resLpc[sf*SmplSubfrLen : (sf+1)*SmplSubfrLen]
-		pc := predcoefs[sf]
-		out := cs.celp.EncodeSubframe(res, &pc, percWght[sf], lags, importance, maxPulses, numsurv)
-		outs = append(outs, out)
+		outs[sf] = cs.celp.EncodeSubframe(res, &predcoefs[sf], percWght[sf][:smplCelpPercRespLen], lags[:], importance, maxPulses, numsurv[:])
 	}
 	return outs
 }
 
 // computePercCorrs computes the per-subframe perceptual autocorrelation (advances
 // perc state EXACTLY ONCE per internal frame).
-func computePercCorrs(cs *celpFrameCtx) [SmplSubfrCount][]float32 {
+func computePercCorrs(cs *celpFrameCtx) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1367-L1397
 	const frameMs = 20
 	const shorter = 32
-	var corrs [SmplSubfrCount][]float32
 	for sf := 1; sf < SmplSubfrCount; sf += 2 {
-		start := cs.intf*SmplIntfLen + (sf-1)*SmplSubfrLen
-		xlen := 2*SmplSubfrLen + shorter
-		xsubfr := make([]float32, xlen)
-		for i := 0; i < xlen; i++ {
-			idx := start + i
-			if idx < len(cs.hpN) {
-				xsubfr[i] = cs.hpN[idx]
-			}
-		}
+		start := smplPitchLagMax + cs.intf*SmplIntfLen + (sf-1)*SmplSubfrLen
+		const xlen = 2*SmplSubfrLen + shorter
 		isLast := int32(0)
 		if cs.intf == 2 && sf == SmplSubfrCount-1 {
 			isLast = 1
 		}
-		r := SmplPercModel(cs.perc, xsubfr, xlen, frameMs, isLast, smplPercRLen)
-		even := make([]float32, smplPercRLen)
-		for i := 0; i < smplPercRLen; i++ {
-			var prev float32
-			if i < len(*cs.percPrev) {
-				prev = (*cs.percPrev)[i]
-			}
-			even[i] = 0.5 * (r[i] + prev)
+		even, r := &cs.percCorrs[sf-1], &cs.percCorrs[sf]
+		SmplPercModel(cs.perc, cs.hpSig[start:start+xlen], xlen, frameMs, isLast, r[:])
+		for i := range even {
+			even[i] = 0.5 * (r[i] + cs.percPrev[i])
 		}
-		corrs[sf-1] = even
-		*cs.percPrev = append([]float32(nil), r...)
-		corrs[sf] = r
+		*cs.percPrev = *r
 	}
-	return corrs
 }
 
-func percCorrsToWght(corrs [][]float32, emph [2]float32, respLen int) [][]float32 {
+// percCorrsToWght returns each subframe's perceptual response in the first respLen places of its row.
+func percCorrsToWght(corrs *[SmplSubfrCount][smplPercRLen]float32, emph [2]float32, respLen int) [SmplSubfrCount][smplPercRLen]float32 {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1401-L1414
 	idx := 0
 	if smplCelpLowRate {
 		idx = 1
 	}
-	out := make([][]float32, len(corrs))
-	for i, c := range corrs {
-		out[i] = SmplPercAc2a(c, smplPercRLen, emph[idx], respLen, SmplPercReg)
+	var out [SmplSubfrCount][smplPercRLen]float32
+	for i := range corrs {
+		SmplPercAc2a(corrs[i][:], emph[idx], SmplPercReg, out[i][:respLen])
 	}
 	return out
 }
 
-func smplLsfInterpolSearch(brec, prevLsfq []float32, winN []float32) ([SmplSubfrCount][17]float32, []float32, int32) {
+func smplLsfInterpolSearch(brec, prevLsfq []float32, winN []float32) ([SmplSubfrCount][17]float32, [SmplIntfLen]float32, int32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1420-L1447
-	residualFor := func(idx int) ([SmplSubfrCount][17]float32, []float32, float32) {
-		pc4, _ := smplLPCInterpolIdx(brec, prevLsfq, idx, SmplNLSF2A)
-		var predcoefs [SmplSubfrCount][17]float32
+	residualFor := func(idx int) (predcoefs [SmplSubfrCount][17]float32, res [SmplIntfLen]float32, sumRms float32) {
+		predcoefs, _ = smplLPCInterpolIdx(brec, prevLsfq, idx, SmplNLSF2A)
 		for sf := 0; sf < SmplSubfrCount; sf++ {
-			predcoefs[sf] = pc4[sf]
-		}
-		res := make([]float32, SmplIntfLen)
-		var sumRms float32
-		for sf := 0; sf < SmplSubfrCount; sf++ {
-			r := smplAnalysisResidualSubfr(&predcoefs[sf], winN, sf)
+			r := res[sf*SmplSubfrLen:][:SmplSubfrLen]
+			smplAnalysisResidualSubfr(&predcoefs[sf], winN, sf, r)
 			var nrg float32
 			for _, v := range r {
 				nrg += v * v
 			}
 			sumRms += float32(math.Sqrt(float64(nrg + 1e-30)))
-			copy(res[sf*SmplSubfrLen:(sf+1)*SmplSubfrLen], r[:])
 		}
 		return predcoefs, res, sumRms
 	}
@@ -476,56 +470,25 @@ func smplLsfInterpolSearch(brec, prevLsfq []float32, winN []float32) ([SmplSubfr
 	return pc0, res0, 0
 }
 
-func smplAnalysisResidualSubfr(aSyn *[17]float32, winN []float32, sf int) [SmplSubfrLen]float32 {
+func smplAnalysisResidualSubfr(aSyn *[17]float32, winN []float32, sf int, res []float32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1451-L1466
-	var res [SmplSubfrLen]float32
-	for n := 0; n < SmplSubfrLen; n++ {
-		idx := SmplOrder + sf*SmplSubfrLen + n
-		acc := winN[idx]
-		for j := 1; j <= SmplOrder; j++ {
-			acc += aSyn[j] * winN[idx-j]
-		}
-		res[n] = acc
-	}
-	return res
+	smplFirMonic16(aSyn, winN[sf*SmplSubfrLen:], res[:SmplSubfrLen])
 }
 
-func smplSilentInternal(synthT *SmplSynthTables) candidate {
+func smplSilentInternal(synthT *SmplSynthTables) SmplInternalParams {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1468-L1500
 	var sym [16]int32
 	for k := 0; k < 16; k++ {
 		sym[k] = int32(len(synthT.Valtables[0][0][0][k]) / 2)
 	}
 	gm, gd, _ := smplRateControlGains(0.0)
-	return candidate{
-		ip: SmplInternalParams{
-			Lsf:   SmplLsfParams{Stage1: 0, Grid: 0, Stage2: sym, Extra: 0},
-			Gains: SmplGainParams{GainMain: gm, GainDelta: gd, NrgRes: [4]int32{-1, -1, -1, -1}},
-		},
-		stage1:   0,
-		grid:     0,
-		qsym:     sym,
-		pulseVec: make([]int32, SmplIntfLen),
-		pitch:    unvoicedPitch(),
-		silent:   true,
+	return SmplInternalParams{
+		Lsf:   SmplLsfParams{Stage1: 0, Grid: 0, Stage2: sym, Extra: 0},
+		Gains: SmplGainParams{GainMain: gm, GainDelta: gd, NrgRes: [4]int32{-1, -1, -1, -1}},
 	}
 }
 
-func smplAutocorr(x []float64, order int) []float64 {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1502-L1513
-	n := len(x)
-	r := make([]float64, order+1)
-	for lag := 0; lag <= order; lag++ {
-		var s float64
-		for i := lag; i < n; i++ {
-			s += x[i] * x[i-lag]
-		}
-		r[lag] = s
-	}
-	return r
-}
-
-func smplBuildPulseParams(pulse []int32) SmplPulseParams {
+func smplBuildPulseParams(pulse *[SmplIntfLen]int32) SmplPulseParams {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1515-L1580
 	const p3 = 4
 	posPer := SmplIntfLen / p3
@@ -543,8 +506,12 @@ func smplBuildPulseParams(pulse []int32) SmplPulseParams {
 	}
 	pp.Total = pp.Subfr[0] + pp.Subfr[1] + pp.Subfr[2] + pp.Subfr[3]
 
-	var magRuns []int32
-	var signs []int32
+	if pp.Total == 0 {
+		return pp
+	}
+	magRuns := make([]int32, 0, pp.Total)
+	var signBuf [SmplIntfLen]int32
+	signs := signBuf[:0]
 	for sf := 0; sf < p3; sf++ {
 		if pp.Subfr[sf] <= 0 {
 			continue
@@ -585,7 +552,7 @@ func smplBuildPulseParams(pulse []int32) SmplPulseParams {
 	pp.MagRuns = magRuns
 
 	numPos := len(signs)
-	var signSyms []SmplRawSym
+	signSyms := make([]SmplRawSym, 0, (numPos+14)/15)
 	p := 0
 	for p < numPos {
 		nbits := numPos - p
@@ -632,106 +599,46 @@ func smplRateControlGains(targetLinear float64) (int32, int32, int32) {
 
 // buildLtpBuf rolls the persistent perceptually-weighted speech buffer and writes
 // this internal frame's weighted speech + lookahead into its tail.
-func buildLtpBuf(cs *celpFrameCtx, percCorrs [][]float32) {
+func buildLtpBuf(cs *celpFrameCtx) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1625-L1690
-	respPitch := percCorrsToWght(percCorrs, [2]float32{smplPercEmphPitch, smplPercEmphPitch}, smplPitchPercRespLen)
+	respPitch := percCorrsToWght(&cs.percCorrs, [2]float32{smplPercEmphPitch, smplPercEmphPitch}, smplPitchPercRespLen)
 	maxLen := MaxLTPBufLen
 	look := smplPitchLookaheadLen
 	framelen := SmplIntfLen
-	ltp := *cs.ltpBuf
+	ltp := cs.ltpBuf[:]
 	keep := maxLen - framelen - look
 	copy(ltp[0:keep], ltp[framelen:framelen+keep])
 
-	frameStart := cs.intf*SmplIntfLen - smplWinnextWbLen
-	hist := smplPitchLagMax
-	sample := func(rel int) float32 {
-		idx := frameStart + rel
-		if idx >= 0 {
-			if idx < len(cs.hpN) {
-				return cs.hpN[idx]
-			}
-			return 0.0
-		}
-		if len(cs.hpPitchHist) == hist {
-			k := idx + hist
-			if k >= 0 {
-				return cs.hpPitchHist[k]
-			}
-		}
-		return 0.0
-	}
 	wOrigin := maxLen - SmplSubfrCount*SmplSubfrLen - look
+	sig := cs.hpSig[smplPitchLagMax+cs.intf*SmplIntfLen-smplWinnextWbLen-SmplOrder:]
 	for i := 0; i < SmplSubfrCount; i++ {
-		coef := respPitch[i]
-		for n := 0; n < SmplSubfrLen; n++ {
-			pos := i*SmplSubfrLen + n
-			res := sample(pos)
-			for j := 1; j < smplPitchPercRespLen; j++ {
-				res += coef[j] * sample(pos-j)
-			}
-			ltp[wOrigin+i*SmplSubfrLen+n] = res
-		}
+		coef := (*[SmplLPCOrder + 1]float32)(respPitch[i][:])
+		smplFirMonic16(coef, sig[i*SmplSubfrLen:], ltp[wOrigin+i*SmplSubfrLen:][:SmplSubfrLen])
 	}
-	coef := respPitch[SmplSubfrCount-1]
-	for n := 0; n < look; n++ {
-		pos := framelen + n
-		res := sample(pos)
-		for j := 1; j < smplPitchPercRespLen; j++ {
-			res += coef[j] * sample(pos-j)
-		}
-		ltp[maxLen-look+n] = res
-	}
+	coef := (*[SmplLPCOrder + 1]float32)(respPitch[SmplSubfrCount-1][:])
+	smplFirMonic16(coef, sig[framelen:], ltp[maxLen-look:])
 }
 
-func smplAnalyzeInternal(synthT *SmplSynthTables, st *SmplFrameSynth, lstate *SmplLsfState, intf int, win []float64, winN []float32, prevNlsf []float32, fe *frontEndLsf, cs *celpFrameCtx) (SmplInternalParams, []float32, bool) {
+func smplAnalyzeInternal(synthT *SmplSynthTables, lstate *SmplLsfState, intf int, win []float64, winN []float32, prevNlsf []float32, fe *frontEndLsf, cs *celpFrameCtx) (SmplInternalParams, []float32, bool) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1697-L1771
-	corrs := computePercCorrs(cs)
-	cs.percCorrs = corrs[:]
-	buildLtpBuf(cs, append([][]float32(nil), cs.percCorrs...))
-	f2 := cs.f2
-	ltpBuf := append([]float32(nil), (*cs.ltpBuf)...)
-	pr := SmplPitch(cs.pitchEst, ltpBuf, &f2, cs.codedAsActiveVoice)
-	lags8 := pr.Lags
-	lagSamples := pr.Lags[0]
-	vstr := SmplGetSignalMode(pr.Pitchcorr, lags8[:], pr.AvgLag, pr.HarmStrength, &f2, cs.spActProb, cs.vuv)
+	computePercCorrs(cs)
+	buildLtpBuf(cs)
+	pr := SmplPitch(cs.pitchEst, cs.ltpBuf[:], &cs.f2, cs.codedAsActiveVoice)
+	vstr := SmplGetSignalMode(pr.Pitchcorr, pr.Lags[:], pr.AvgLag, pr.HarmStrength, &cs.f2, cs.spActProb, cs.vuv)
 	cs.voicingStrength = vstr
-	isVoicedDecision := vstr > 0.0 && cs.codedAsActiveVoice
-	if isVoicedDecision {
-		lstate.PrevLagSamples = lagSamples
-	} else {
+	voiced := vstr > 0.0 && cs.codedAsActiveVoice
+	if !voiced {
 		lstate.PrevLagSamples = 0.0
-	}
-	if !isVoicedDecision {
 		cs.pitchEst.ResetCond()
-		lags8 = [8]float32{}
+		ip, nlsf := smplUnvoicedCandidate(synthT, win, winN, prevNlsf, fe, cs)
+		SmplAdvanceLsfState(lstate, intf, 0)
+		return ip, nlsf, false
 	}
-
-	voicedLstate := *lstate
-	SmplAdvanceLsfState(&voicedLstate, intf, 1)
-	var vd *voicedDecision
-	if isVoicedDecision {
-		vd = smplVoicedDecisionForLag(pr.BlocksegIdx, &pr.Laginds, cs, &lags8)
-	}
-
-	var chosen candidate
-	var chosenLstate *SmplLsfState
-	var isVoiced bool
-	if vd != nil {
-		chosen = smplVoicedCandidate(synthT, win, prevNlsf, fe, cs, vd)
-		chosenLstate = &voicedLstate
-		isVoiced = true
-	} else {
-		chosen = smplUnvoicedCandidate(synthT, st, win, winN, prevNlsf, fe, cs)
-		isVoiced = false
-	}
-	committedNlsf := commitCandidate(synthT, st, &chosen, prevNlsf)
-	if chosen.stage1 == 1 {
-		*lstate = *chosenLstate
-		smplReplayPitchState(lstate, 4, chosen.ip.Pulses.Subfr, &chosen.ip.Pitch)
-	} else {
-		SmplAdvanceLsfState(lstate, intf, chosen.stage1)
-	}
-	return chosen.ip, committedNlsf, isVoiced
+	lstate.PrevLagSamples = pr.Lags[0]
+	SmplAdvanceLsfState(lstate, intf, 1)
+	ip, nlsf := smplVoicedCandidate(synthT, win, prevNlsf, fe, cs, pr.BlocksegIdx, &pr.Laginds)
+	smplReplayPitchState(lstate, 4, ip.Pulses.Subfr, &ip.Pitch)
+	return ip, nlsf, true
 }
 
 func smplReplayPitchState(st *SmplLsfState, p3 int32, subfrCounts [4]int32, pp *SmplPitchParams) {
@@ -752,110 +659,55 @@ func smplReplayPitchState(st *SmplLsfState, p3 int32, subfrCounts [4]int32, pp *
 	st.PrevLagidx = nidx
 }
 
-type voicedDecision struct {
-	pp    SmplPitchParams
-	pitch SmplPitchSynth
-}
-
-func smplVoicedDecisionForLag(blocksegIdx int, laginds *[8]int32, cs *celpFrameCtx, lags8 *[8]float32) *voicedDecision {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1808-L1838
-	var blockLags8 [8]float32
-	for b := 0; b < 8; b++ {
-		v := float32(laginds[b])*0.5 + 32.0
-		if v > 320.0 {
-			v = 320.0
-		}
-		blockLags8[b] = v
-	}
-	*lags8 = blockLags8
-	for sf := 0; sf < SmplSubfrCount; sf++ {
-		cs.blockLags[sf] = [2]float32{blockLags8[2*sf], blockLags8[2*sf+1]}
-	}
-	var meanLag float32
-	for _, v := range blockLags8 {
-		meanLag += v
-	}
-	meanLag /= 8.0
-
-	pp := SmplPitchParams{GainIdx: [4]int32{5, 5, 5, 5}, BlocksegIdx: blocksegIdx, Laginds: *laginds}
-	pitch := SmplPitchSynth{Voiced: true, LagSubfr: [4]float64{float64(meanLag), float64(meanLag), float64(meanLag), float64(meanLag)}, NormGain: smplVoicedNormGain}
-	return &voicedDecision{pp: pp, pitch: pitch}
-}
-
-func smplVoicedCandidate(synthT *SmplSynthTables, win []float64, prevNlsf []float32, fe *frontEndLsf, cs *celpFrameCtx, vd *voicedDecision) candidate {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1846-L1930
-	winN := make([]float32, len(win))
+func smplVoicedCandidate(synthT *SmplSynthTables, win []float64, prevNlsf []float32, fe *frontEndLsf, cs *celpFrameCtx, blocksegIdx int, laginds *[8]int32) (SmplInternalParams, []float32) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/analysis.rs#L1808-L1930
+	var winN [SmplOrder + SmplIntfLen]float32
 	for i, v := range win {
 		winN[i] = float32(v / 32768.0)
 	}
-	gainQ := [4]int32{}
-
-	bgrid, bsym, brec, _ := fe.quantize(synthT, 1, prevNlsf)
-	pc4, _ := smplLPCInterpol(brec, fe.prevLsfq, SmplNLSF2A)
-	var predcoefs [SmplSubfrCount][17]float32
-	for sf := 0; sf < SmplSubfrCount; sf++ {
-		predcoefs[sf] = pc4[sf]
-	}
-	resLpc := make([]float32, SmplIntfLen)
-	for sf := 0; sf < SmplSubfrCount; sf++ {
-		r := smplAnalysisResidualSubfr(&predcoefs[sf], winN, sf)
-		copy(resLpc[sf*SmplSubfrLen:(sf+1)*SmplSubfrLen], r[:])
+	var blockLags [SmplSubfrCount][2]float32
+	for b, li := range laginds {
+		blockLags[b/2][b%2] = min(float32(li)*0.5+32.0, 320.0)
 	}
 
-	blockLags := cs.blockLags
-	percCorrs := cs.percCorrs
-	celpOut := runCelpSubframes(cs, &predcoefs, resLpc, &blockLags, percCorrs, SmplPercEmphV, 1)
+	bgrid, bsym, brec := fe.quantize(synthT, 1, prevNlsf)
+	predcoefs, _ := smplLPCInterpol(brec, fe.prevLsfq, SmplNLSF2A)
+	var resLpc [SmplIntfLen]float32
+	for sf := 0; sf < SmplSubfrCount; sf++ {
+		smplAnalysisResidualSubfr(&predcoefs[sf], winN[:], sf, resLpc[sf*SmplSubfrLen:][:SmplSubfrLen])
+	}
+
+	celpOut := runCelpSubframes(cs, &predcoefs, &resLpc, &blockLags, SmplPercEmphV, 1)
 
 	const main = 1
-	pulseVec := make([]int32, SmplIntfLen)
+	var pulseVec [SmplIntfLen]int32
 	var acbg, fcbg [4]int32
 	for sf := 0; sf < SmplSubfrCount; sf++ {
 		out := &celpOut[sf]
-		for _, v := range out.Pulses[main] {
+		for _, v := range out.Pulses[main][:out.NPulses[main]] {
 			sign := int32(1) + 2*(int32(v)>>15)
 			pos := int32(v)*sign - 1
 			if pos >= 0 && pos < int32(SmplSubfrLen) {
 				pulseVec[sf*SmplSubfrLen+int(pos)] += sign
 			}
 		}
-		ai := int32(out.AcbIdx[main])
-		if ai < 0 {
-			ai = 0
-		}
-		if ai > 15 {
-			ai = 15
-		}
-		acbg[sf] = ai
-		fi := int32(out.GainIdx[main])
-		if fi < 0 {
-			fi = 0
-		}
-		fcbg[sf] = fi
+		acbg[sf] = min(max(int32(out.AcbIdx[main]), 0), 15)
+		fcbg[sf] = max(int32(out.GainIdx[main]), 0)
 	}
-	ppPulses := smplBuildPulseParams(pulseVec)
-	subfr := ppPulses.Subfr
-	pp := vd.pp
-	pp.GainIdx = acbg
+	ppPulses := smplBuildPulseParams(&pulseVec)
+	pp := SmplPitchParams{GainIdx: acbg, BlocksegIdx: blocksegIdx, Laginds: *laginds}
 	for sf := 0; sf < 4; sf++ {
-		if subfr[sf] > 0 {
+		if ppPulses.Subfr[sf] > 0 {
 			pp.FiltIdx[sf] = fcbg[sf]
 		} else {
 			pp.FiltIdx[sf] = -1
 		}
 	}
 
-	return candidate{
-		ip: SmplInternalParams{
-			Lsf:      SmplLsfParams{Stage1: 1, Grid: bgrid, Stage2: bsym, Extra: 0},
-			Pulses:   ppPulses,
-			HasPitch: true,
-			Pitch:    pp,
-		},
-		stage1:   1,
-		grid:     bgrid,
-		qsym:     bsym,
-		pulseVec: pulseVec,
-		gainQ:    gainQ,
-		pitch:    vd.pitch,
-	}
+	return SmplInternalParams{
+		Lsf:      SmplLsfParams{Stage1: 1, Grid: bgrid, Stage2: bsym, Extra: 0},
+		Pulses:   ppPulses,
+		HasPitch: true,
+		Pitch:    pp,
+	}, brec
 }

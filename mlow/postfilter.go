@@ -194,16 +194,15 @@ func SmplGetHpCoefs(fcornerHz float32) (coefMA, coefAR [3]float32) {
 	return smplCalcHPCoefs(hpDefMAF, hpDefARF, hpDefARR, fc/16000.0)
 }
 
-// SmplFiltArma2: MA2 numerator then AR2 denominator, shared 4-wide state.
+// SmplFiltArma2: MA2 numerator then AR2 denominator, shared 4-wide state. out must not overlap input.
 func SmplFiltArma2(input []float32, n int, coefMA, coefAR [3]float32, state *[4]float32, out []float32) {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/smpl_harmcomb.rs#L194-L211
-	tmp := make([]float32, n)
 	maSt := [2]float32{state[0], state[1]}
-	SmplPfFir3(input, n, coefMA, &maSt, tmp)
+	SmplPfFir3(input, n, coefMA, &maSt, out)
 	state[0] = maSt[0]
 	state[1] = maSt[1]
 	arSt := [2]float32{state[2], state[3]}
-	pfFiltAR2(tmp, n, coefAR[1], coefAR[2], &arSt, out)
+	pfFiltAR2(out, n, coefAR[1], coefAR[2], &arSt, out)
 	state[2] = arSt[0]
 	state[3] = arSt[1]
 }

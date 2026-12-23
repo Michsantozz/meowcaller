@@ -228,12 +228,12 @@ func SmplNLSF2A(nlsf []float32) []float32 {
 	// bit-exact — there is no isolated vector for this WASM-domain alt synth path.
 	order := len(nlsf)
 	half := order / 2
-	cosv := make([]float64, order)
+	var cosBuf [SmplOrder]float64
+	var pBuf, qBuf [SmplOrder/2 + 1]float64
+	cosv, p, q := cosBuf[:order], pBuf[:half+1], qBuf[:half+1]
 	for i, x := range nlsf {
 		cosv[i] = math.Cos(float64(x))
 	}
-	p := make([]float64, half+1)
-	q := make([]float64, half+1)
 	smplNLSFPoly(p, cosv, half, 0)
 	smplNLSFPoly(q, cosv, half, 1)
 

@@ -32,7 +32,9 @@ const (
 	smplVuvHyst      float32 = 0.05
 	transitionIx             = SmplFLen / 3 // low/high spectral-tilt band split
 	harmonicityUndef float32 = -10000.0
-	numHarms                 = 4
+	// vuvNrgFloor is the energy the spectral tilt already treats as nothing.
+	vuvNrgFloor float32 = 1e-9
+	numHarms            = 4
 )
 
 // smplInvSigmoid is the C smpl_inv_sigmoid: -ln(1/x - 1).
@@ -209,6 +211,12 @@ func SmplGetSignalMode(
 		smthCoef := -0.5 * vadStrength
 		vuv.nrgLoBgn += smthCoef * (nrgLo - vuv.nrgLoBgn)
 		vuv.nrgHiBgn += smthCoef * (nrgHi - vuv.nrgHiBgn)
+		if vuv.nrgLoBgn < vuvNrgFloor {
+			vuv.nrgLoBgn = 0
+		}
+		if vuv.nrgHiBgn < vuvNrgFloor {
+			vuv.nrgHiBgn = 0
+		}
 	}
 	loDiff := nrgLo - vuv.nrgLoBgn
 	if loDiff < 0.0 {
@@ -218,7 +226,7 @@ func SmplGetSignalMode(
 	if hiDiff < 0.0 {
 		hiDiff = 0.0
 	}
-	tiltLin := (loDiff - hiDiff) / (nrgLo + nrgHi + 1e-9)
+	tiltLin := (loDiff - hiDiff) / (nrgLo + nrgHi + vuvNrgFloor)
 	tiltStrength := tiltLin * tiltLin * tiltLin // make less binary
 	lagStrength := -smplSigmoid(0.25 * (38.0 - avgLag))
 
@@ -608,7 +616,31 @@ func EncodeSmplFrame(fp *SmplFrameParams, log ...zerolog.Logger) ([]byte, error)
 // history (SmplEncoderState, in analysis.go) persists across Encode calls.
 type MlowEncoder struct {
 	state SmplEncoderState
+	clean [opusFrameSamps]float32
+	still stillness
 	log   zerolog.Logger
+}
+
+// stillness recognizes the point where digital silence stops changing the encoder: a silent packet
+// that left the encoder's memory as it found it will come out the same for as long as the input
+// stays silent and the voice activity detector says the same. From there the packet is repeated
+// instead of computed again.
+type stillness struct {
+	memory  encoderMemory
+	next    encoderMemory
+	silent  bool // the previous packet was silent and memory is the state it left
+	settled bool
+	vad     VadPacketResult
+	packet  []byte
+}
+
+// observe records a silent packet that was computed.
+func (s *stillness) observe(es *SmplEncoderState, vad VadPacketResult, packet []byte) {
+	es.memory(&s.next)
+	s.settled = s.silent && s.next == s.memory
+	s.memory, s.silent = s.next, true
+	s.vad = vad
+	s.packet = append(s.packet[:0], packet...)
 }
 
 // NewMlowEncoder allocates a fresh encoder.
@@ -621,6 +653,7 @@ func NewMlowEncoder(opts ...Option) *MlowEncoder {
 func (e *MlowEncoder) Reset() {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/encode.rs#L40-L43
 	e.state = SmplEncoderState{}
+	e.still = stillness{}
 }
 
 // Encode turns one 60 ms frame (exactly 960 samples) into a wire MLow frame:
@@ -632,7 +665,7 @@ func (e *MlowEncoder) Encode(pcm []float32) ([]byte, error) {
 		return nil, errors.New("mlow encode: expected 960 samples (60 ms @16 kHz)")
 	}
 	e.log.Trace().Int("samples", len(pcm)).Msg("encode frame: sanitizing and analyzing")
-	clean := make([]float32, len(pcm))
+	silent := true
 	for i, s := range pcm {
 		switch {
 		case math.IsNaN(float64(s)):
@@ -642,8 +675,19 @@ func (e *MlowEncoder) Encode(pcm []float32) ([]byte, error) {
 		case s > 1.0:
 			s = 1.0
 		}
-		clean[i] = s
+		e.clean[i] = s
+		silent = silent && s == 0
 	}
-	fp := smplAnalyzeFrameSt(&e.state, clean)
-	return EncodeSmplFrame(&fp, e.log)
+	vad := smplVoiceActivity(&e.state, &e.clean)
+	if silent && e.still.settled && vad == e.still.vad {
+		return append([]byte(nil), e.still.packet...), nil
+	}
+	fp := smplAnalyzeFrameSt(&e.state, &e.clean, vad)
+	out, err := EncodeSmplFrame(&fp, e.log)
+	if err == nil && silent {
+		e.still.observe(&e.state, vad, out)
+	} else {
+		e.still.silent, e.still.settled = false, false
+	}
+	return out, err
 }

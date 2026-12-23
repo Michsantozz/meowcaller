@@ -507,10 +507,14 @@ func (t *CcTables) Runlen(oct int32) *runlenCmfs { return &t.runlen[oct-1] }
 
 // cdfWindow returns the n-entry CDF window base[start:start+n], zero-filling any
 // out-of-range entries — the seed-table equivalent of the old mem.CDFAt zero-fill
-// (RangeDecoder.decode_cdf_window in the reference).
+// (RangeDecoder.decode_cdf_window in the reference). A window inside the table is a view of it: read
+// only.
 //
 // Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/924eb2c15aa9ffc7362293c74b2888e171831434/wacore/src/voip/mlow/rangecoder.rs#L228-L245
 func cdfWindow(base []uint16, start, n int) []uint16 {
+	if start >= 0 && n >= 0 && start+n <= len(base) {
+		return base[start : start+n : start+n]
+	}
 	w := make([]uint16, n)
 	for i := 0; i < n; i++ {
 		if j := start + i; j >= 0 && j < len(base) {
