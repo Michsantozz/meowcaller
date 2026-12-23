@@ -7,6 +7,21 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### relay — a distant relay is no longer read as a congested one
+- `RelayMediaChannel.BufferedAmount` counts only the bytes that are late: not acknowledged, and
+  sent longer ago than the shortest round trip the channel has seen (`sendBacklog`). SCTP
+  releases a packet when it is acknowledged, so the amount used before always held one round trip
+  of media. Past 80 ms of round trip, 1.5 Mbit/s of video stays above the 15000 bytes at which
+  `videoSender` sheds pictures, and the peer got nothing but the keyframes.
+- `minSendWindow` (75000 bytes) is the least SCTP keeps in flight, so the first keyframes of a
+  call do not wait for the window to grow.
+- Whole calls over a simulated path, pictures delivered of about 208 in 15 s. Round trip 124 ms:
+  7 before, all now (with 0.3% loss too). A 2 Mbit/s uplink, too small for the call: 6 before and
+  6 now, with the same voice delivered (14 s of 15). Counting only what waits for the congestion
+  window would have cut that voice to 1.6 s.
+- Unit tests, and `TestDistantRelayIsNotReadAsCongested` over a real SCTP channel with 120 ms of
+  delay; also with the race detector. Live validation with real calls pending.
+
 ### mlow — the encoder costs a third in speech and next to nothing in silence
 - Measured on one PC, codec only, share of one core per call. Speech without pauses: 3.5% before,
   1.1% now (whatsapp-rust 162a04aa: 0.8%). Four seconds of speech and six of silence, repeated:

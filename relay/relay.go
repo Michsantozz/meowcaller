@@ -82,6 +82,7 @@ type RelayMediaChannel struct {
 	dtlsConn net.Conn
 	assoc    *sctp.Association
 	dc       *datachannel.DataChannel
+	backlog  sendBacklog
 	log      zerolog.Logger
 }
 
@@ -104,6 +105,7 @@ func (c *RelayMediaChannel) Close() error {
 func (c *RelayMediaChannel) Send(data []byte) (int, error) {
 	// NOT VALIDATED: no vector exists for the live transport; exercised only against a real relay.
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/src/voip/transport.rs#L118-L124
+	c.backlog.note(time.Now(), len(data))
 	n, err := c.dc.Write(data)
 	if err != nil {
 		c.log.Debug().Err(err).Int("packet_bytes", len(data)).Msg("relay send failed")
@@ -113,12 +115,16 @@ func (c *RelayMediaChannel) Send(data []byte) (int, error) {
 	return n, nil
 }
 
-// BufferedAmount reports the bytes the channel has accepted but not yet put on
-// the wire. The media channel neither retransmits nor pushes back, so a send
-// rate above the link's shows up here first.
+// BufferedAmount reports the bytes the channel has accepted that are late to reach the relay:
+// neither acknowledged nor recent enough to still be on the way (see sendBacklog). The media
+// channel neither retransmits nor pushes back, so a send rate above the link's shows up here
+// first.
 func (c *RelayMediaChannel) BufferedAmount() uint64 {
+	// The reference asks for the bytes not yet put on the wire. The data channel's own amount
+	// also holds the ones that left and are not acknowledged yet, so it is not used as it is.
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/d3437534914af0dd56cfbb3148e2671389cdaaac/wacore/src/voip_control/transport.rs#L131-L133
-	return c.dc.BufferedAmount()
+	roundTrip := time.Duration(c.assoc.SRTT() * float64(time.Millisecond))
+	return c.backlog.estimate(time.Now(), c.dc.BufferedAmount(), roundTrip)
 }
 
 // Recv reads one DataChannel message into buf, returning its length.
@@ -187,7 +193,7 @@ func ConnectRelayMedia(relayAddr *net.UDPAddr, opts ...Option) (*RelayMediaChann
 	lg.Debug().Msg("relay dtls handshake complete")
 
 	// 3. SCTP association over the DTLS conn.
-	assoc, err := sctp.ClientWithOptions(sctp.WithNetConn(dtlsConn), sctp.WithName("wa-voip"))
+	assoc, err := sctp.ClientWithOptions(sctp.WithNetConn(dtlsConn), sctp.WithName("wa-voip"), sctp.WithMinCwnd(minSendWindow))
 	if err != nil {
 		return fail(fmt.Errorf("sctp client: %w", err))
 	}
