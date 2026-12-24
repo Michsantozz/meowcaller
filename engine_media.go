@@ -1010,8 +1010,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	}()
 	videoReceiveStates := make(map[*participantAudioReceiver]*videoReceiveState)
 	appDataReceivers := make(map[*participantAudioReceiver]*appDataReceiver)
-	lastVideoPLI := make(map[uint32]time.Time)
-	// Call.RequestVideoKeyframe only raises this flag: lastVideoPLI belongs to the
+	keyframeRequests := newVideoKeyframeRequests()
+	// Call.RequestVideoKeyframe only raises this flag: keyframeRequests belongs to the
 	// receive loop, which serves the request on the next relay packet.
 	keyframeWanted := new(atomic.Bool)
 	e.mu.Lock()
@@ -1181,9 +1181,11 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				if err != nil {
 					return
 				}
+				// The peer reads what reached us from these reports and sets its video's quality by
+				// them, so a call that only receives video still sends them.
 				videoStats := txVideoPipe.SenderStats()
-				if videoStats.PacketsSent > 0 {
-					videoReports := videoReception.Reports(nowMs)
+				videoReports := videoReception.Reports(nowMs)
+				if videoStats.PacketsSent > 0 || len(videoReports) > 0 {
 					_, err = sendMediaSrtcpReceptionReports(
 						videoRtcp,
 						videoStats,
@@ -1337,6 +1339,17 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			handAudioOn(audio, header, true)
 		}
 	}
+	sendVideoPLI := func(ssrc uint32) {
+		packet, err := videoRtcp.pictureLossIndication(ssrc)
+		if err == nil {
+			_, err = ch.Send(packet)
+		}
+		if err != nil {
+			log.Warn().Err(err).Uint32("ssrc", ssrc).Msg("failed to request a video keyframe")
+			return
+		}
+		log.Debug().Uint32("ssrc", ssrc).Msg("requested a video keyframe")
+	}
 	// handVideoOn feeds what a receiver's hold released into its reassembly, hands each completed
 	// access unit to the call with its own RTP timestamp, and asks the peer for a keyframe only
 	// when a picture was lost (videoKeyframeDue). holdStats is what the hold did on the way.
@@ -1375,6 +1388,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				})
 			}
 			videoWireFrame++
+			if rtp.AUHasIDR(frame.accessUnit) {
+				keyframeRequests.answered(frame.ssrc)
+			}
 			e.c.diag.Emit("video", map[string]any{"event": "frame", "ssrc": frame.ssrc, "bytes": len(frame.accessUnit), "rtp_ts": frame.timestamp})
 			deliveredParticipantFrame := false
 			if call != nil {
@@ -1406,14 +1422,8 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				videoSinkMissing++
 			}
 		})
-		if videoKeyframeDue(holdStats, recoveryNeeded) && shouldSendVideoPLI(lastVideoPLI, ssrc, time.Now()) {
-			packet, feedbackErr := videoRtcp.pictureLossIndication(ssrc)
-			if feedbackErr == nil {
-				_, feedbackErr = ch.Send(packet)
-			}
-			if feedbackErr != nil {
-				log.Warn().Err(feedbackErr).Uint32("ssrc", ssrc).Msg("failed to request video keyframe after RTP loss")
-			}
+		if videoKeyframeDue(holdStats, recoveryNeeded) && keyframeRequests.request(ssrc, time.Now()) {
+			sendVideoPLI(ssrc)
 		}
 		recovered := state.takeRecoveredAudio()
 		if !groupMode.Load() {
@@ -1436,6 +1446,11 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 		}
 	}
+	sendDueKeyframeRequests := func() {
+		for _, ssrc := range keyframeRequests.due(time.Now()) {
+			sendVideoPLI(ssrc)
+		}
+	}
 	var readDeadline time.Time
 	readDeadlineFired := false
 	for {
@@ -1451,6 +1466,9 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				}
 			}
 		}
+		if at, kept := keyframeRequests.deadline(); kept && (wake.IsZero() || at.Before(wake)) {
+			wake = at
+		}
 		// Re-armed only when the earliest deadline moved, or once it fired: a passed deadline
 		// fails every read until it is set again.
 		if readDeadlineFired || !wake.Equal(readDeadline) {
@@ -1464,6 +1482,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			if errors.Is(err, os.ErrDeadlineExceeded) {
 				readDeadlineFired = true
 				expireVideoHolds()
+				sendDueKeyframeRequests()
 				continue
 			}
 			return fmt.Errorf("relay recv: %w", err)
@@ -1476,7 +1495,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				}
 				state.hold.Reset()
 				state.assembler = rtp.H264AccessUnitAssembler{}
-				delete(lastVideoPLI, receiver.videoSSRC)
+				keyframeRequests.forget(receiver.videoSSRC)
 				delete(videoReceiveStates, receiver)
 			}
 			for receiver := range appDataReceivers {
@@ -1489,21 +1508,15 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		}
 		if keyframeWanted.Swap(false) {
 			for receiver := range videoReceiveStates {
-				if !shouldSendVideoPLI(lastVideoPLI, receiver.videoSSRC, time.Now()) {
-					continue
-				}
-				packet, feedbackErr := videoRtcp.pictureLossIndication(receiver.videoSSRC)
-				if feedbackErr == nil {
-					_, feedbackErr = ch.Send(packet)
-				}
-				if feedbackErr != nil {
-					log.Warn().Err(feedbackErr).Uint32("ssrc", receiver.videoSSRC).Msg("failed to send requested video keyframe PLI")
+				if keyframeRequests.request(receiver.videoSSRC, time.Now()) {
+					sendVideoPLI(receiver.videoSSRC)
 				}
 			}
 		}
 		// The peer's other streams keep arriving through a gap in its video, so a hold mostly
 		// runs out between packets rather than at the read deadline.
 		expireVideoHolds()
+		sendDueKeyframeRequests()
 		relayRx.Add(1)
 		rawPkt := buf[:n]
 		pkt, groupWrapped, groupValid := relay.UnwrapGroupForwardingPacket(rawPkt)
@@ -2054,7 +2067,12 @@ func (s *mediaSrtcpSender) installKeys(keys srtp.E2eSrtpKeys) {
 func (s *mediaSrtcpSender) senderReport(stats rtp.RtcpSenderStats, nowMs uint64, report *rtp.RtcpReceptionReport) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	plain := rtp.BuildSenderReportWithSdesAndReception(s.ssrc, &stats, nowMs, &s.cname, report, s.profile)
+	var plain []byte
+	if stats.PacketsSent == 0 && report != nil {
+		plain = rtp.BuildReceiverReportWithSdes(s.ssrc, &s.cname, report, s.profile)
+	} else {
+		plain = rtp.BuildSenderReportWithSdesAndReception(s.ssrc, &stats, nowMs, &s.cname, report, s.profile)
+	}
 	packet, err := srtp.ProtectSrtcp(&s.keys, s.ssrc, s.index, plain)
 	if err == nil {
 		s.index++
@@ -2066,7 +2084,13 @@ func (s *mediaSrtcpSender) groupSenderReport(stats rtp.RtcpSenderStats, nowMs ui
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/6e202a6d6ec5a9384bae6ccbe621966edeee6592/datasheets/group-media-rtcp-feedback.md#L53-L75
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	plain := rtp.BuildGroupSenderReport(s.ssrc, &stats, nowMs, report, rtp.RTCPGroupReportExtension{})
+	extension := rtp.GroupReportExtension(report)
+	var plain []byte
+	if stats.PacketsSent == 0 && report != nil {
+		plain = rtp.BuildGroupReceiverReport(s.ssrc, report, extension)
+	} else {
+		plain = rtp.BuildGroupSenderReport(s.ssrc, &stats, nowMs, report, extension)
+	}
 	packet, err := srtp.ProtectSrtcp(&s.keys, s.ssrc, s.index, plain)
 	if err == nil {
 		s.index++
@@ -2074,16 +2098,63 @@ func (s *mediaSrtcpSender) groupSenderReport(stats rtp.RtcpSenderStats, nowMs ui
 	return packet, err
 }
 
-func shouldSendVideoPLI(lastSent map[uint32]time.Time, mediaSSRC uint32, now time.Time) bool {
-	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/e2e_srtp.rs#L34-L70
-	if lastSent == nil {
+// videoKeyframeRequests spaces the keyframe requests (PLI) sent for each inbound video stream.
+// A request made too soon after the stream's last one is kept and falls due when the interval
+// ends: dropped, it would leave the picture frozen until the peer's next loss, since a damaged
+// picture is reported once. It belongs to the receive loop.
+type videoKeyframeRequests struct {
+	lastSent map[uint32]time.Time
+	pending  map[uint32]struct{}
+}
+
+func newVideoKeyframeRequests() *videoKeyframeRequests {
+	return &videoKeyframeRequests{lastSent: make(map[uint32]time.Time), pending: make(map[uint32]struct{})}
+}
+
+// request asks for a keyframe of the stream and reports whether to send it now.
+func (r *videoKeyframeRequests) request(mediaSSRC uint32, now time.Time) bool {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/a69d3e2/wacore/src/voip/engine.rs#L2303-L2345
+	if previous, ok := r.lastSent[mediaSSRC]; ok && now.Sub(previous) < videoPLIInterval {
+		r.pending[mediaSSRC] = struct{}{}
 		return false
 	}
-	if previous, ok := lastSent[mediaSSRC]; ok && now.Sub(previous) < videoPLIInterval {
-		return false
-	}
-	lastSent[mediaSSRC] = now
+	r.lastSent[mediaSSRC] = now
+	delete(r.pending, mediaSSRC)
 	return true
+}
+
+// answered drops the kept request of a stream that has delivered a keyframe since.
+func (r *videoKeyframeRequests) answered(mediaSSRC uint32) {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/a69d3e2/wacore/src/voip/engine.rs#L1012-L1021
+	delete(r.pending, mediaSSRC)
+}
+
+// forget drops a stream that left the call.
+func (r *videoKeyframeRequests) forget(mediaSSRC uint32) {
+	delete(r.lastSent, mediaSSRC)
+	delete(r.pending, mediaSSRC)
+}
+
+// deadline is when the first kept request falls due.
+func (r *videoKeyframeRequests) deadline() (time.Time, bool) {
+	var first time.Time
+	for ssrc := range r.pending {
+		if at := r.lastSent[ssrc].Add(videoPLIInterval); first.IsZero() || at.Before(first) {
+			first = at
+		}
+	}
+	return first, !first.IsZero()
+}
+
+// due takes the streams whose kept request is to be sent now.
+func (r *videoKeyframeRequests) due(now time.Time) []uint32 {
+	var ssrcs []uint32
+	for ssrc := range r.pending {
+		if now.Sub(r.lastSent[ssrc]) >= videoPLIInterval && r.request(ssrc, now) {
+			ssrcs = append(ssrcs, ssrc)
+		}
+	}
+	return ssrcs
 }
 
 func (s *mediaSrtcpSender) pictureLossIndication(mediaSSRC uint32) ([]byte, error) {

@@ -2,6 +2,7 @@ package meowcaller
 
 import (
 	"bytes"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,20 +34,127 @@ func TestVideoRtpDurationSamples(t *testing.T) {
 	}
 }
 
-func TestVideoPLIThrottleIsParticipantScoped(t *testing.T) {
-	lastSent := make(map[uint32]time.Time)
+func TestVideoKeyframeRequestsAreSpacedPerStream(t *testing.T) {
+	requests := newVideoKeyframeRequests()
 	now := time.Unix(100, 0)
-	if !shouldSendVideoPLI(lastSent, 1, now) {
-		t.Fatal("first PLI was throttled")
+	if !requests.request(1, now) {
+		t.Fatal("first request was held back")
 	}
-	if shouldSendVideoPLI(lastSent, 1, now.Add(videoPLIInterval-time.Millisecond)) {
-		t.Fatal("repeated PLI inside interval was sent")
+	if requests.request(1, now.Add(videoPLIInterval-time.Millisecond)) {
+		t.Fatal("repeated request inside the interval was sent")
 	}
-	if !shouldSendVideoPLI(lastSent, 2, now.Add(time.Millisecond)) {
-		t.Fatal("another participant's first PLI was throttled")
+	if !requests.request(2, now.Add(time.Millisecond)) {
+		t.Fatal("another participant's first request was held back")
 	}
-	if !shouldSendVideoPLI(lastSent, 1, now.Add(videoPLIInterval)) {
-		t.Fatal("PLI at interval boundary remained throttled")
+	if !requests.request(1, now.Add(videoPLIInterval)) {
+		t.Fatal("request at the interval boundary was held back")
+	}
+}
+
+func TestVideoKeyframeRequestInsideTheIntervalIsSentWhenItEnds(t *testing.T) {
+	requests := newVideoKeyframeRequests()
+	now := time.Unix(100, 0)
+	requests.request(1, now)
+	if _, kept := requests.deadline(); kept {
+		t.Fatal("a sent request left a deadline")
+	}
+	// A burst of losses is one kept request, not one per loss.
+	requests.request(1, now.Add(100*time.Millisecond))
+	requests.request(1, now.Add(200*time.Millisecond))
+	at, kept := requests.deadline()
+	if !kept || !at.Equal(now.Add(videoPLIInterval)) {
+		t.Fatalf("deadline = %v, %v, want the end of the interval", at, kept)
+	}
+	if due := requests.due(at.Add(-time.Millisecond)); len(due) != 0 {
+		t.Fatalf("due before the deadline = %v", due)
+	}
+	if due := requests.due(at); len(due) != 1 || due[0] != 1 {
+		t.Fatalf("due at the deadline = %v, want stream 1", due)
+	}
+	if due := requests.due(at.Add(time.Hour)); len(due) != 0 {
+		t.Fatalf("the kept request was sent twice: %v", due)
+	}
+	// Sending it starts a new interval.
+	if requests.request(1, at.Add(time.Millisecond)) {
+		t.Fatal("the kept request did not start a new interval")
+	}
+}
+
+func TestVideoKeyframeRequestIsDroppedOnceAnsweredOrTheStreamLeaves(t *testing.T) {
+	now := time.Unix(100, 0)
+	for name, drop := range map[string]func(*videoKeyframeRequests){
+		"answered": func(r *videoKeyframeRequests) { r.answered(1) },
+		"left":     func(r *videoKeyframeRequests) { r.forget(1) },
+	} {
+		requests := newVideoKeyframeRequests()
+		requests.request(1, now)
+		requests.request(1, now.Add(time.Millisecond))
+		drop(requests)
+		if _, kept := requests.deadline(); kept {
+			t.Errorf("%s: a deadline remained", name)
+		}
+		if due := requests.due(now.Add(time.Hour)); len(due) != 0 {
+			t.Errorf("%s: due = %v, want none", name, due)
+		}
+	}
+}
+
+// What the peer sent us is reported to it whether or not we send video of our own.
+func TestVideoReportGoesOutWithoutVideoOfOurOwn(t *testing.T) {
+	const ours, theirs = 0x11111111, 0x22222222
+	report := &rtp.RtcpReceptionReport{Ssrc: theirs, FractionLost: 12, BytesReceived: 9000, ReceiveRateBps: 800_000}
+	for _, tt := range []struct {
+		name       string
+		packets    uint32
+		group      bool
+		packetType uint8
+	}{
+		{"1:1, receiving only", 0, false, rtp.RtcpPtRr},
+		{"1:1, sending too", 5, false, rtp.RtcpPtSr},
+		{"group, receiving only", 0, true, rtp.RtcpPtRr},
+		{"group, sending too", 5, true, rtp.RtcpPtSr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sender, err := newMediaSrtcpSender(iota32(), "111111111111111:0@lid", ours, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receiver, err := newMediaSrtcpReceiver(iota32(), "111111111111111:0@lid")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var packets [][]byte
+			sent, err := sendMediaSrtcpReceptionReports(
+				sender, rtp.RtcpSenderStats{PacketsSent: tt.packets}, 1_000,
+				[]*rtp.RtcpReceptionReport{report}, tt.group,
+				func(packet []byte) error { packets = append(packets, packet); return nil },
+			)
+			if err != nil || sent != 1 || len(packets) != 1 {
+				t.Fatalf("sent %d packets %d, %v", sent, len(packets), err)
+			}
+			plain, _, ok := receiver.unprotect(ours, packets[0])
+			if !ok {
+				t.Fatal("report did not decrypt")
+			}
+			if plain[1] != tt.packetType {
+				t.Fatalf("packet type = %d, want %d", plain[1], tt.packetType)
+			}
+			got, ok := rtp.ParseReceptionReportFor(plain, theirs)
+			if !ok || got.FractionLost != 12 {
+				t.Fatalf("report = %+v, %v", got, ok)
+			}
+			if tt.group {
+				block := 28
+				if tt.packetType == rtp.RtcpPtRr {
+					block = 8
+				}
+				if bytes := binary.BigEndian.Uint32(plain[block+24:]); bytes != 9000 {
+					t.Fatalf("group report bytes received = %d, want 9000", bytes)
+				}
+			} else if got.BytesReceived != 9000 || got.ReceiveRateBps != 800_000 {
+				t.Fatalf("1:1 report = %+v", got)
+			}
+		})
 	}
 }
 

@@ -88,9 +88,22 @@ type RtcpReceptionReport struct {
 // to the reception report of a 1:1 call.
 const rtcpReceptionExtensionLen = 24
 
-// RTCPGroupReportExtension is the opaque eight-byte suffix on one native group
-// audio reception report.
+// RTCPGroupReportExtension is the eight-byte suffix on one native group reception
+// report: the payload bytes received on the stream, then the session's bandwidth
+// estimate in bit/s.
 type RTCPGroupReportExtension [8]byte
+
+// GroupReportExtension is the extension that goes with report in a group call. The
+// bandwidth estimate stays zero, WhatsApp's value for a statistic it does not have: this
+// client makes none.
+func GroupReportExtension(report *RtcpReceptionReport) RTCPGroupReportExtension {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/a69d3e2/wacore/src/voip/rtcp.rs#L1229-L1233
+	var extension RTCPGroupReportExtension
+	if report != nil {
+		binary.BigEndian.PutUint32(extension[0:4], report.BytesReceived)
+	}
+	return extension
+}
 
 // RtcpReceptionStats tracks one inbound RTP stream and produces interval loss,
 // jitter, LSR, and DLSR fields for periodic reception reports. Its methods are
@@ -384,15 +397,44 @@ func BuildSenderReportWithSdesAndReception(localSsrc uint32, stats *RtcpSenderSt
 	out := make([]byte, 0, len(sr)+48+len(sdes))
 	out = append(out, sr[:]...)
 	if report != nil {
-		out[0] |= 1
-		out = appendReceptionReport(out, report)
-		var extension [rtcpReceptionExtensionLen]byte
-		binary.BigEndian.PutUint32(extension[0:4], report.BytesReceived)
-		binary.BigEndian.PutUint32(extension[20:24], report.ReceiveRateBps)
-		out = append(out, extension[:]...)
-		binary.BigEndian.PutUint16(out[2:4], uint16(len(out)/4-1))
+		out = appendWhatsappReceptionReport(out, report)
 	}
 	out = append(out, sdes[:]...)
+	return out
+}
+
+// BuildReceiverReportWithSdes builds the Receiver Report form of a 1:1 report, for a
+// stream this client receives while it sends none: no sender section, and the same
+// reception block as the Sender Report form.
+func BuildReceiverReportWithSdes(localSsrc uint32, cname *[WhatsappRtcpCnameLen]byte, report *RtcpReceptionReport, profileExtension bool) []byte {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/a69d3e2/wacore/src/voip/rtcp.rs#L1199-L1223
+	sdes := BuildSourceDescription(localSsrc, cname, profileExtension)
+	out := make([]byte, 0, 8+48+len(sdes))
+	out = append(out, receiverReportHeader(localSsrc)...)
+	if profileExtension {
+		out[0] |= 0x10
+	}
+	if report != nil {
+		out = appendWhatsappReceptionReport(out, report)
+	}
+	return append(out, sdes[:]...)
+}
+
+// receiverReportHeader is a Receiver Report with no reception block yet.
+func receiverReportHeader(localSsrc uint32) []byte {
+	return binary.BigEndian.AppendUint32([]byte{0x80, RtcpPtRr, 0, 1}, localSsrc)
+}
+
+// appendWhatsappReceptionReport adds to the report packet in out its one reception block and
+// WhatsApp's 1:1 transport statistics, and counts both in the packet's header.
+func appendWhatsappReceptionReport(out []byte, report *RtcpReceptionReport) []byte {
+	out[0] |= 1
+	out = appendReceptionReport(out, report)
+	var extension [rtcpReceptionExtensionLen]byte
+	binary.BigEndian.PutUint32(extension[0:4], report.BytesReceived)
+	binary.BigEndian.PutUint32(extension[20:24], report.ReceiveRateBps)
+	out = append(out, extension[:]...)
+	binary.BigEndian.PutUint16(out[2:4], uint16(len(out)/4-1))
 	return out
 }
 
@@ -415,6 +457,21 @@ func buildGroupSenderReportFromSenderSection(sender [28]byte, report *RtcpRecept
 	sender[0] = sender[0]&0xe0 | 1
 	out := make([]byte, 0, len(sender)+24+len(extension))
 	out = append(out, sender[:]...)
+	out = appendReceptionReport(out, report)
+	out = append(out, extension[:]...)
+	binary.BigEndian.PutUint16(out[2:4], uint16(len(out)/4-1))
+	return out
+}
+
+// BuildGroupReceiverReport is BuildGroupSenderReport for a stream this client receives while
+// it sends none: the same reception block and extension, with no sender section.
+func BuildGroupReceiverReport(localSSRC uint32, report *RtcpReceptionReport, extension RTCPGroupReportExtension) []byte {
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/a69d3e2/wacore/src/voip/rtcp.rs#L1276-L1292
+	out := receiverReportHeader(localSSRC)
+	if report == nil {
+		return out
+	}
+	out[0] |= 1
 	out = appendReceptionReport(out, report)
 	out = append(out, extension[:]...)
 	binary.BigEndian.PutUint16(out[2:4], uint16(len(out)/4-1))
