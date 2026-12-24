@@ -96,6 +96,7 @@ func DecodeSmplLsf(
 	st *SmplLsfState,
 	config int,
 	intf int,
+	codedActive bool,
 ) SmplLsfIndices {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/c697c36ffa7875c304ceea9154be30b66cada914/wacore/src/voip/mlow/smpl_decode.rs#L218-L291
 	var idx SmplLsfIndices
@@ -110,7 +111,13 @@ func DecodeSmplLsf(
 			sel = 1
 		}
 	}
-	stage1 := dec.DecodeCDF(t.LsfSel[sel])
+	// The selector is only on the wire when the packet was coded as active voice. A packet coded
+	// inactive has none and is unvoiced; reading one would shift every symbol after it.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/a69d3e2/wacore/src/voip/mlow/smpl_decode.rs#L97-L127
+	var stage1 int32
+	if codedActive {
+		stage1 = dec.DecodeCDF(t.LsfSel[sel])
+	}
 	idx.Stage1 = stage1
 
 	// match := (not the first frame) && stage1 == prev. On a no-match the four
@@ -149,7 +156,10 @@ func DecodeSmplLsf(
 		idx.StageNraw[k] = int32(len(c)) - 2
 	}
 
-	// Read 4 — the 3-symbol "extra" LSF CDF, which always fires for the 1:1 path.
-	idx.Extra = dec.DecodeCDF(t.LsfExtra)
+	// Read 4 — the 3-symbol "extra" LSF CDF (the interpolation index), on the wire under the same
+	// condition as the selector.
+	if codedActive {
+		idx.Extra = dec.DecodeCDF(t.LsfExtra)
+	}
 	return idx
 }

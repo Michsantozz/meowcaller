@@ -190,7 +190,12 @@ func (d *MlowDecoder) decodeFrame(frame []byte) []float32 {
 		d.log.Debug().Msg("decode frame: standard-Opus packet, not handled, emitting silence")
 		return make([]float32, outLen)
 	}
-	if toc.SID || !toc.Active {
+	// A SID (DTX) packet is silence. A packet merely coded inactive is not: with DTX off the peer's
+	// encoder keeps sending what it hears this way, and WhatsApp plays it. The other inactive
+	// packets, such as the one-byte 10 ms 0x00 seen in calls, have no geometry this decoder runs
+	// and stay silence of their own length.
+	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/a69d3e2/wacore/src/voip/mlow/decoder.rs#L297-L314
+	if toc.SID || (!toc.Active && (toc.SampleRate != 16000 || toc.FrameMs != 60)) {
 		d.stats.Silent++
 		d.log.Trace().Bool("sid", toc.SID).Bool("active", toc.Active).Msg("decode frame: inactive/SID, emitting silence")
 		return make([]float32, outLen)
@@ -210,10 +215,12 @@ func (d *MlowDecoder) decodeFrame(frame []byte) []float32 {
 		return make([]float32, opusFrameSamps)
 	}
 	d.stats.Active++
-	return d.decodeActiveFrame(frame, outLen)
+	return d.decodeCodedFrame(frame, outLen, toc.Active)
 }
 
-func (d *MlowDecoder) decodeActiveFrame(frame []byte, outLen int) []float32 {
+// decodeCodedFrame decodes a 60 ms frame that carries coded sound. codedActive is whether the
+// peer coded it as active voice, which decides the symbols the frame holds.
+func (d *MlowDecoder) decodeCodedFrame(frame []byte, outLen int, codedActive bool) []float32 {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/ed12f359a086b28e807ba236f0977af1000859fe/wacore/src/voip/mlow/decoder.rs#L101-L217
 	config := int(frame[0]>>2) & 1
 	tbl := LoadSmplTables()
@@ -221,6 +228,10 @@ func (d *MlowDecoder) decodeActiveFrame(frame []byte, outLen int) []float32 {
 	mem := LoadSmplMem()
 	dec := NewRangeDecoder(frame[1:])
 	lowRate := (frame[0]>>2)&1 != 0
+	activeClass := int32(0)
+	if codedActive {
+		activeClass = 1
+	}
 	numSubframes := int32(4)
 	if lowRate {
 		numSubframes = 2
@@ -232,8 +243,8 @@ func (d *MlowDecoder) decodeActiveFrame(frame []byte, outLen int) []float32 {
 	packetLags := make([]float32, 0, 3*8)
 	var avgNormBr float32
 	for f := 0; f < 3; f++ {
-		lsf := DecodeSmplLsf(dec, tbl, &d.state.Lstate, config, f)
-		pulses := DecodeSmplPulses(dec, mem, SmplIntfLen, numSubframes, 1, int32(config), lsf.Stage1)
+		lsf := DecodeSmplLsf(dec, tbl, &d.state.Lstate, config, f, codedActive)
+		pulses := DecodeSmplPulses(dec, mem, SmplIntfLen, numSubframes, activeClass, int32(config), lsf.Stage1)
 		voiced := lsf.Stage1 == 1
 		var total int32
 		for _, c := range pulses.Subfr {
