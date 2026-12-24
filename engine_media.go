@@ -320,8 +320,8 @@ func describeRelayEndpoints(rd *relayData) []string {
 		if len(ep.addresses) > 0 {
 			addr = fmt.Sprintf("%s:%d", ep.addresses[0].ipv4, ep.addresses[0].port)
 		}
-		out = append(out, fmt.Sprintf("%s %s relay_id=%d token_id=%d auth_token_id=%d is_fna=%t c2r_rtt=%d",
-			ep.relayName, addr, ep.relayID, ep.tokenID, ep.authTokenID, ep.isFNA, ep.c2rRTT))
+		out = append(out, fmt.Sprintf("%s %s relay_id=%d token_id=%d auth_token_id=%d is_fna=%t xpop=%t c2r_rtt=%d",
+			ep.relayName, addr, ep.relayID, ep.tokenID, ep.authTokenID, ep.isFNA, ep.xpop, ep.c2rRTT))
 	}
 	return out
 }

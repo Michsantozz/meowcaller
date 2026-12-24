@@ -7,6 +7,19 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 
 ## [Unreleased]
 
+### engine — a placed call dials a relay the callee holds too
+- A `te2` with `xtoken_id` and no `token_id` is a cross-region (xpop) relay, and each side of the
+  call gets one of its own; the other relays are the same on both sides. A placed call preferred
+  the endpoint with `auth_token_id` other than 0, which is the xpop one, and announced it. A callee
+  that allocates on a single relay had no match for it and took another: the call was answered and
+  stayed silent both ways until `connect_timeout`.
+- `getMediaRelayEndpoint` leaves an xpop relay out of that preference and, in a block that has one,
+  takes the nearest relay both sides hold (`sharedRelayEndpoint`). A block without xpop picks as
+  before. Each offered relay is logged with `xpop=`.
+- The two lists in `TestPlacedCallTakesARelayTheCalleeHolds` are those of a real failed call
+  (2026-12-24, New York to Brazil: 3 of 3 silent). That its relay 1 was an xpop one is read from
+  the shape, equal to the captures in oxidezap/whatsapp-rust#1914. Not yet proven on a call.
+
 ### relay — a packet still on the road is no longer given up
 - The media channel allows SCTP one retransmission (`mediaRetransmits`) instead of none. pion
   gives a packet up as soon as it was sent more often than allowed, checked while it sends it, so

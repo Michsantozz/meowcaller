@@ -2006,8 +2006,11 @@ type relayEndpoint struct {
 	tokenID     uint32
 	authTokenID uint32
 	isFNA       bool
-	c2rRTT      uint32
-	addresses   []relayAddress
+	// xpop marks a cross-region relay (its te2 names xtoken_id, not token_id). The server
+	// gives each side an xpop relay of its own; the other relays are the same on both sides.
+	xpop      bool
+	c2rRTT    uint32
+	addresses []relayAddress
 }
 
 type relayData struct {
@@ -2098,6 +2101,17 @@ func attrUint(n *waBinary.Node, key string) uint32 {
 	return uint32(v)
 }
 
+// relayIsXpop reports whether a <te2> endpoint is a cross-region relay: it carries
+// xtoken_id and no usable token_id.
+func relayIsXpop(n *waBinary.Node) bool {
+	ag := n.AttrGetter()
+	if _, err := strconv.ParseUint(ag.OptionalString("token_id"), 10, 32); err == nil {
+		return false
+	}
+	_, err := strconv.ParseUint(ag.OptionalString("xtoken_id"), 10, 32)
+	return err == nil
+}
+
 // relayTokenID is the index of the relay <token> a <te2> endpoint signs its
 // allocate with. A cross-region relay names it xtoken_id instead of token_id;
 // defaulting that to 0 signs with another relay's token and the relay refuses
@@ -2174,6 +2188,7 @@ func parseRelayData(node *waBinary.Node) *relayData {
 			tokenID:     relayTokenID(child),
 			authTokenID: attrUint(child, "auth_token_id"),
 			isFNA:       child.AttrGetter().String("is_fna") == "1",
+			xpop:        relayIsXpop(child),
 			c2rRTT:      attrUint(child, "c2r_rtt"),
 			addresses: []relayAddress{{
 				ipv4: fmt.Sprintf("%d.%d.%d.%d", ab[0], ab[1], ab[2], ab[3]),
@@ -2197,6 +2212,10 @@ func parseRelayData(node *waBinary.Node) *relayData {
 // rule there. A caller that dials a single non-FNA relay (another library client, which
 // gets no FNA endpoint in a datacenter) is only reachable on that relay: allocating on
 // our own FNA relay connects with no media in either direction. Proven live both ways.
+//
+// A call we place never prefers an xpop relay: the callee's list holds another one in its
+// place, so a callee that allocates on a single relay finds no match for the one we
+// announce, and the call connects silent both ways (sharedRelayEndpoint).
 func getMediaRelayEndpoint(rd *relayData, inbound bool) *relayEndpoint {
 	if inbound {
 		for _, announced := range rd.callerRelays {
@@ -2227,9 +2246,12 @@ func getMediaRelayEndpoint(rd *relayData, inbound bool) *relayEndpoint {
 		}
 	}
 	for i := range rd.endpoints {
-		if e := &rd.endpoints[i]; !e.isFNA && e.authTokenID != 0 {
+		if e := &rd.endpoints[i]; !e.isFNA && e.authTokenID != 0 && !e.xpop {
 			return e
 		}
+	}
+	if e := sharedRelayEndpoint(rd); e != nil {
+		return e
 	}
 	for i := range rd.endpoints {
 		if e := &rd.endpoints[i]; !e.isFNA {
@@ -2240,4 +2262,29 @@ func getMediaRelayEndpoint(rd *relayData, inbound bool) *relayEndpoint {
 		return &rd.endpoints[0]
 	}
 	return nil
+}
+
+// sharedRelayEndpoint returns, for a relay block that offers an xpop relay, the nearest relay
+// the other side's block holds too: neither FNA nor xpop, measured ones first. It returns nil
+// when the block has no xpop relay or no other to take.
+func sharedRelayEndpoint(rd *relayData) *relayEndpoint {
+	hasXpop := false
+	var best *relayEndpoint
+	for i := range rd.endpoints {
+		e := &rd.endpoints[i]
+		if e.xpop {
+			hasXpop = true
+			continue
+		}
+		if e.isFNA || len(e.addresses) == 0 {
+			continue
+		}
+		if best == nil || (e.c2rRTT != 0 && (best.c2rRTT == 0 || e.c2rRTT < best.c2rRTT)) {
+			best = e
+		}
+	}
+	if !hasXpop {
+		return nil
+	}
+	return best
 }
